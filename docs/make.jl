@@ -29,6 +29,9 @@ makedocs(;
         "Reference" => [
             "Truncation" => "truncation-note.md",
             "API Reference" => "api.md",
+            "States and Measurements API" => "api-states.md",
+            "Gates and Evolution API" => "api-evolution.md",
+            "Layer MPOs and ScarFinder API" => "api-mpo-scarfinder.md",
         ],
     ],
     (DOCS_SMOKE ? (; remotes=nothing) : (;))...,
