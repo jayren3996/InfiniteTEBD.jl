@@ -10,6 +10,42 @@ if !isdefined(Main, :TestUtils)
 end
 using .TestUtils: bell_gate, pauli_matrices, right_canonical_error
 
+@testset "Batched endpoint expectations" begin
+    rng = MersenneTwister(806)
+    bonds, dims = (3, 2, 4, 2), (2, 3, 2, 2)
+    tensors = [randn(rng, ComplexF64, bonds[mod1(k - 1, 4)], dims[k], bonds[k]) for k in 1:4]
+    ψ = iMPS(tensors, [fill(inv(sqrt(b)), b) for b in bonds], 4)
+    restore_canonical!(ψ)
+    original = deepcopy(ψ)
+    left() = randn(rng, ComplexF64, 2, 2)
+    right() = randn(rng, ComplexF64, 3, 3)
+    shared_right = right()
+    shared = [EndpointGate([left(), left()], [shared_right, shared_right]) for _ in 1:4]
+    distinct = [EndpointGate([left()], [right()]) for _ in 1:10]
+
+    for ops in (shared, distinct)
+        # The wrapped interval is (4, 1, 2), with unequal endpoint dimensions.
+        I2 = Matrix{ComplexF64}(I, 2, 2)
+        dense = [sum(kron(L, I2, R) for (L, R) in zip(op.left, op.right)) for op in ops]
+        @test expect(ψ, ops, 4, 2) ≈ [expect(ψ, M, 4, 2) for M in dense] atol=1e-11
+        @test expect(ψ, ops, 1, 2) ≈ [expect(ψ, op, 1, 2) for op in ops] atol=1e-11
+    end
+
+    first_result = expect(ψ, shared, 4, 2)
+    shared_right[2, 1] += 0.5
+    second_result = expect(ψ, shared, 4, 2)
+    @test !isapprox(first_result, second_result)
+    @test second_result ≈ [expect(ψ, op, 4, 2) for op in shared] atol=1e-11
+    @test ψ.Γ == original.Γ && ψ.λ == original.λ
+
+    mixed_precision = mps_promote_type(ComplexF32, ψ)
+    @test expect(mixed_precision, distinct, 4, 2) ==
+          [expect(mixed_precision, op, 4, 2) for op in distinct]
+    @test isempty(expect(ψ, EndpointGate[], 4, 2))
+    @test_throws ArgumentError expect(ψ, shared, 1, 1)
+    @test_throws DimensionMismatch expect(ψ, shared, 1, 3)
+end
+
 @testset "Dense gates preserve different local dimensions" begin
     function product_state(dims)
         tensors = [reshape([1.0; zeros(d - 1)], 1, d, 1) for d in dims]
@@ -103,37 +139,6 @@ end
     end
 end
 
-@testset "QR-TEBD CERTIFIES THE WRITTEN RIGHT PROJECTION" begin
-    M = [1.0 0.0; 1.0 1.0]
-    seed = reshape([1.0, -1.0], 2, 1) / sqrt(2)
-    S, Vt, info = InfiniteTEBD._qr_two_site_split(M, seed;
-        maxdim=1, projection_tol=0.4, expansion=0)
-    @test info.used_qr && info.target_met
-    @test only(S) ≈ sqrt(2)
-    @test info.projection_error ≈ 1/3
-    @test info.projection_error ≈ norm(M - M * Vt' * Vt)^2 / norm(M)^2
-
-    _, _, fallback = InfiniteTEBD._qr_two_site_split(M, seed;
-        maxdim=1, projection_tol=0.01, expansion=0)
-    @test !fallback.used_qr && !fallback.target_met
-    @test fallback.projection_error ≈ last(svdvals(M))^2 / sum(abs2, M)
-
-    # The right-space certificate also applies to the unnormalized tensor
-    # reconstructed by the actual adjacent periodic gate path.
-    rng = MersenneTwister(803)
-    d, χ = 4, 3
-    a = iMPS([randn(rng, ComplexF64, χ, d, χ) for _ in 1:3])
-    X = Diagonal(ComplexF64[1, 1, -1, -1])
-    G = exp(-1e-3im * kron(X, X))
-    b = deepcopy(a)
-    stats = InfiniteTEBD._applygate_qr_experiment!(a, G, 3, 1;
-        maxdim=χ, projection_tol=1e-5, expansion=2)
-    applygate!(b, G, 3, 1; maxdim=χ)
-    @test stats.used_qr && stats.target_met
-    @test maximum(length.(a.λ)) <= χ
-    @test inner_product(a, b) / sqrt(inner_product(a)*inner_product(b)) ≈ 1 atol=1e-6
-end
-
 @testset "TWO_SITE_RECONSTRUCTION_WITHOUT_SCHMIDT_INVERSION" begin
     A = reshape(ComplexF64[1, 2, 3], 3, 1, 1)
     B = ones(ComplexF64, 1, 1, 1)
@@ -166,6 +171,28 @@ end
     end
 end
 
+@testset "Prepared identity preserves weak Schmidt directions" begin
+    rng = MersenneTwister(17)
+    weak = Float32[1, 1e-6]
+    strong = Float32[sqrt(3f0) / 2, 1 / 2]
+    tensors = map((strong, weak)) do λ
+        A = zeros(Float32, 2, 4, 2)
+        for a in 1:2, b in 1:2
+            A[a, (a - 1) * 2 + b, b] = λ[b]
+        end
+        Q = Matrix(qr(randn(rng, Float32, 4, 4)).Q)
+        return InfiniteTEBD.tensor_umul(Q, A)
+    end
+    initial = iMPS(collect(tensors), [strong, weak], 2)
+    id = Matrix{Float32}(I, 4, 4)
+    ψ, stats = applygate!(deepcopy(initial), EndpointGate([id], [id]), 1, 2;
+                         maxdim=2, return_stats=true)
+    @test stats.max_discarded_weight == 0
+    @test right_canonical_error(ψ) < 2e-6
+    @test ψ.λ[1] ≈ initial.λ[1]
+    @test reduced_density(ψ, 1, 2) ≈ reduced_density(initial, 1, 2) atol=2e-6
+end
+
 @testset "ENDPOINT_GATES_MATCH_CONTIGUOUS_ORACLE" begin
     rng = MersenneTwister(156)
     X = ComplexF64[0 1; 1 0]
@@ -186,6 +213,7 @@ end
             ψ = deepcopy(template)
             apply_endpoint_gate!(ψ, pair, i, j; method, maxdim=32)
             @test inner_product(ψ, reference) / sqrt(inner_product(ψ)*inner_product(reference)) ≈ 1 atol=1e-10
+            @test reduced_density(ψ, i, 1) ≈ reduced_density(reference, i, 1) atol=1e-10
         end
 
         # The MPO backend sweeps the same cuts and uses the same error
@@ -237,9 +265,7 @@ end
         for gate in (endpoint, controlled)
             actual = applygate!(deepcopy(ψ), gate, i, j; maxdim=2, recanonicalize=true)
             expected = applygate!(deepcopy(ψ), gate, i, j; maxdim=2)
-            if gate isa EndpointGate || j < i
-                canonical!(expected; maxdim=2)
-            end
+            canonical!(expected; maxdim=2)
             @test actual.Γ == expected.Γ && actual.λ == expected.λ
         end
     end
@@ -414,6 +440,34 @@ end
     @test InfiniteTEBD.inner_product(ψ2) ≈ exp(1) atol=1e-12  # |exp(0.5)|² = e
 end
 
+@testset "Non-wrapping filters refresh Schmidt environments when requested" begin
+    Z = Diagonal([1.0, -1.0])
+    filter = Diagonal([1.0, 0.5])
+    initial = product_iMPS(ComplexF64, fill([1, 0], 4))
+    applygate!(initial, bell_gate(), 2, 3)
+    for (gate, start, stop) in ((filter, 2, 2), (kron(I(2), filter), 1, 2))
+        ψ = applygate!(deepcopy(initial), gate, start, stop; recanonicalize=true)
+        @test expect(ψ, Z, 2, 2) ≈ 0.6 atol=1e-12
+        @test expect(ψ, Z, 3, 3) ≈ 0.6 atol=1e-12
+        @test ψ.λ[2].^2 ≈ [0.8, 0.2] atol=1e-12
+        @test right_canonical_error(ψ) < 1e-10
+    end
+
+    ψ = product_iMPS(ComplexF64, [[0, 1]])
+    applygate!(ψ, filter, 1, 1; recanonicalize=true, renormalize=false)
+    @test inner_product(ψ) ≈ 0.25
+end
+
+@testset "Annihilating one-site gate preserves the normalized input" begin
+    initial = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
+    for recanonicalize in (false, true)
+        ψ = deepcopy(initial)
+        @test_throws ArgumentError applygate!(ψ, Diagonal([0.0, 1.0]), 1, 1;
+                                               recanonicalize)
+        @test ψ.Γ == initial.Γ && ψ.λ == initial.λ
+    end
+end
+
 @testset "LEGACY_CUTOFF_KEYWORD_IS_ACCEPTED" begin
     G = bell_gate()
     ψ = product_iMPS(ComplexF64, [[1, 0], [1, 0]])
@@ -458,25 +512,23 @@ end
     @test stats.num_saturated == 0
 end
 
-@testset "LEGACY_ADAPTIVE_EVOLVE_KEYWORDS_ARE_ACCEPTED" begin
-    G = bell_gate()
-    ψ = product_iMPS(ComplexF64, [[1, 0], [1, 0]])
-
-    @test evolve!(
-        ψ,
-        [(G, 1, 2)],
-        1;
-        maxdim=4,
-        mindim=1,
-        cutoff=0.0,
-        chi_policy=:adaptive,
-        q=1.0,
-        alpha=0.1,
-    ) === ψ
-    @test maximum(length.(ψ.λ)) == 2
-    @test all(length(λ) <= 4 for λ in ψ.λ)
-
-    @test_throws ArgumentError evolve!(ψ, [(G, 1, 2)], 1; chi_policy=:unknown)
+@testset "Removed rank policy is rejected before evolution" begin
+    initial = product_iMPS(ComplexF64, [[1, 0], [1, 0]])
+    gates = [(bell_gate(), 1, 2)]
+    X = [0.0 1.0; 1.0 0.0]
+    layers = [[(kron(X, X), 1, 2)]]
+    for args in ((gates, 1), (layers, 0.1, 1))
+        ψ = deepcopy(initial)
+        samples = Int[]
+        observe(ψ, k, stats) = push!(samples, k)
+        @test_throws ArgumentError evolve!(ψ, args...; chi_policy=:adaptive, observe)
+        @test isempty(samples)
+        @test ψ.Γ == initial.Γ && ψ.λ == initial.λ
+        @test_throws ArgumentError evolve!(ψ, args...; chi_policy=:unknown)
+        reference = evolve!(deepcopy(initial), args...; maxdim=4)
+        @test evolve!(ψ, args...; maxdim=4, chi_policy=:fixed) === ψ
+        @test ψ.Γ == reference.Γ && ψ.λ == reference.λ
+    end
 end
 
 @testset "PUBLIC_GATE_VALIDATION_ERRORS" begin

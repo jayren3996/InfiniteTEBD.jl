@@ -27,11 +27,14 @@ function _tolerance(vals::AbstractVector{<:Number}; zerotol::Real=ZEROTOL, rtol:
     return _tolerance(scale; zerotol, rtol)
 end
 
-function _positive_eigensystem(H::AbstractMatrix; zerotol::Real=ZEROTOL, rtol::Real=sqrt(eps(Float64)))
+function _fixed_point_eigensystem(H)
     vals, vecs = eigen(Hermitian(H))
     realvals = Float64.(real.(vals))
     _finite_entries(realvals, "fixed-point eigenvalues")
+    return realvals, vecs
+end
 
+function _positive_eigensystem(realvals, vecs; zerotol::Real=ZEROTOL, rtol::Real=sqrt(eps(Float64)))
     tol = _tolerance(realvals; zerotol, rtol)
     clean = similar(realvals)
     for i in eachindex(realvals)
@@ -46,6 +49,11 @@ function _positive_eigensystem(H::AbstractMatrix; zerotol::Real=ZEROTOL, rtol::R
     end
     return clean[support], vecs[:, support]
 end
+
+_positive_eigensystem(H::AbstractMatrix; kwargs...) =
+    _positive_eigensystem(_fixed_point_eigensystem(H)...; kwargs...)
+
+struct _CanonicalMetricRankLoss <: Exception end
 
 function _transfer_degeneracy(Γ::AbstractArray{<:Number,3})
     Dl, _, Dr = size(Γ)
@@ -171,6 +179,7 @@ function schmidt_canonical(
     symmetry_break::Symbol=:none,
     tol::Union{Nothing,Real}=nothing,
     maxiter::Union{Nothing,Integer}=nothing,
+    retry_qr::Bool=false,
 )
     _validate_canonical_options(maxdim, cutoff, noninjective, symmetry_break)
     S_in = _sanitize_schmidt_values(S)
@@ -221,15 +230,26 @@ function schmidt_canonical(
     tensor_lmul!(S_in, Γl)
     L = steady_mat(Γl; dir=:l, tol, maxiter)
 
-    left, right, weights, λ = _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize, zerotol)
+    left, right, weights, λ = _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize,
+        zerotol, retry_qr=retry_qr && !degeneracy.degenerate)
     Γ_new = canonical_gauging(Γc, right, left)
     tensor_rmul!(Γ_new, weights)
     return Γ_new, λ
 end
 
-function _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize, zerotol=ZEROTOL)
-    er, vr = _positive_eigensystem(R; zerotol)
-    el, vl = _positive_eigensystem(L; zerotol)
+function _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize, zerotol=ZEROTOL,
+                         retry_qr=false)
+    rval, rvec = _fixed_point_eigensystem(R)
+    lval, lvec = _fixed_point_eigensystem(L)
+    er, vr = _positive_eigensystem(rval, rvec; zerotol)
+    el, vl = _positive_eigensystem(lval, lvec; zerotol)
+    if retry_qr && min(length(er), length(el)) < length(S_in) &&
+            first(rval) > length(rval) * eps(real(eltype(R))) * last(rval) &&
+            first(lval) > length(lval) * eps(real(eltype(L))) * last(lval)
+        # Both fixed points have resolvable full support. Filtering either one
+        # here would turn a gauge-conditioning threshold into a physical cut.
+        throw(_CanonicalMetricRankLoss())
+    end
     if length(er) < size(vr, 1)
         @warn "Low-rank compression in schmidt_canonical: right fixed-point rank $(length(er)) < bond dimension $(size(vr, 1))."
     end
@@ -297,6 +317,7 @@ function schmidt_canonical(
     symmetry_break::Symbol=:none,
     tol::Union{Nothing,Real}=nothing,
     maxiter::Union{Nothing,Integer}=nothing,
+    retry_qr::Bool=false,
 )
     n = length(Γs)
     Γ_grouped = tensor_group(Γs)
@@ -311,6 +332,7 @@ function schmidt_canonical(
         symmetry_break,
         tol,
         maxiter,
+        retry_qr,
     )
     if isone(n)
         Dl, d, Dr = size(A)
@@ -320,9 +342,9 @@ function schmidt_canonical(
             overlap .+= As * As'
         end
         scale = sqrt(real(tr(overlap)) / Dl)
-        if isfinite(scale) && scale > 0
-            A ./= scale
-        end
+        isfinite(scale) && scale > 0 || throw(ArgumentError(
+            "canonical!: single-site tensor has zero or non-finite norm"))
+        A ./= scale
         return [A], [λ]
     end
     tensor_lmul!(λ, A)
@@ -349,7 +371,20 @@ function _cell_environment(tensors, dir; tol, maxiter, checked=false, seed=nothi
     isnothing(seed) && (seed = Matrix{eltype(first(tensors))}(I, χ, χ))
     action = _chain_transfer_action(tensors, tensors; dir)
     tol = isnothing(tol) ? max(1e-12, 10eps(real(eltype(seed)))) : tol
-    _, vectors, info = eigsolve(action, seed, 1, :LR; ishermitian=false,
+    scale = norm(action(seed)) / norm(seed)
+    R = real(float(eltype(seed)))
+    scaled_action = if sqrt(floatmin(R)) <= scale <= sqrt(floatmax(R))
+        function (ρ)
+            response = action(ρ)
+            response ./= scale
+        end
+    else
+        # A long scaled cell can overflow or underflow before the full
+        # response is measured. Use fixed site scales in that case.
+        bounded, _ = _bounded_transfer_cell(tensors, R)
+        first(_scaled_chain_transfer_action(bounded, bounded, seed; dir))
+    end
+    _, vectors, info = eigsolve(scaled_action, seed, 1, :LR; ishermitian=false,
                                 _krylov_opts(; tol, maxiter)...)
     info.converged >= 1 || _gram_failure(
         ErrorException("unit-cell transfer fixed point did not converge for dir=$dir"), checked)
@@ -357,7 +392,11 @@ function _cell_environment(tensors, dir; tol, maxiter, checked=false, seed=nothi
     phase = tr(ρ)
     isfinite(phase) && !iszero(phase) || _gram_failure(
         ArgumentError("invalid unit-cell transfer fixed point"), checked)
-    return first(_normalize_cell_environment(ρ / phase; checked))
+    environment = first(_normalize_cell_environment(ρ / phase; checked))
+    propagated = first(_normalize_cell_environment(scaled_action(environment); checked))
+    norm(propagated - environment) <= max(10tol, 100eps(real(eltype(seed)))) ||
+        _gram_failure(ErrorException("inconsistent unit-cell transfer fixed point for dir=$dir"), checked)
+    return environment
 end
 
 """
@@ -398,7 +437,7 @@ end
 
 function _restore_canonical_auto!(ψ; tol, maxiter, accelerate)
     threshold = 10 * _qr_target(ψ, tol, maxiter)[1]
-    trial = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+    trial = _stage_imps(ψ)
     gram_error = try
         _restore_canonical!(trial; tol, maxiter, checked=true)
         _check_restored_gauge(trial, threshold) ? nothing :
@@ -410,9 +449,7 @@ function _restore_canonical_auto!(ψ; tol, maxiter, accelerate)
     if isnothing(gram_error)
         seam = argmin(length.(trial.λ))
         _check_small_transfer_uniqueness(trial.Γ[[seam+1:trial.n; 1:seam]])
-        ψ.Γ .= trial.Γ
-        ψ.λ .= trial.λ
-        return ψ
+        return _commit_imps!(ψ, trial)
     end
     try
         _restore_canonical_qr!(ψ; tol, maxiter, accelerate)
@@ -447,7 +484,7 @@ function _restore_canonical!(ψ::DenseIMPS; tol, maxiter, reduce_right_support::
     # contractions follow the same cyclic order.
     seam_index = argmin(length.(ψ.λ))
     order = [seam_index+1:n; 1:seam_index]
-    tensors = ψ.Γ[order]
+    tensors, logscale = _bounded_transfer_cell(ψ.Γ[order], real(float(eltype(ψ))))
     seam_right = _cell_environment(tensors, :r; tol, maxiter, checked)
     right = Vector{typeof(seam_right)}(undef, n)
     right[n] = seam_right
@@ -504,7 +541,7 @@ function _restore_canonical!(ψ::DenseIMPS; tol, maxiter, reduce_right_support::
     end
     ψ.Γ[order] = gauged
     ψ.λ[order] = spectra
-    return sum(log, scales) / 2
+    return logscale + sum(log, scales) / 2
 end
 
 function _qr_phases(carry)
@@ -514,27 +551,6 @@ function _qr_phases(carry)
     isfinite(scale) && all(p -> abs(p) > threshold, pivots) ||
         throw(ArgumentError("periodic QR/LQ found a numerically rank-deficient carry"))
     return pivots ./ abs.(pivots), scale
-end
-
-function _right_lq_sweep(tensors, seed, B=nothing)
-    carry = seed
-    for i in reverse(eachindex(tensors))
-        A = tensors[i]
-        l, d, r = size(A)
-        l <= d*r || throw(ArgumentError("bond before site $i cannot be right-isometric at fixed dimension"))
-        block = reshape(reshape(A, l*d, r) * carry, l, d*r)
-        F = lq!(block)
-        carry = Matrix(F.L)
-        phases, scale = _qr_phases(carry)
-        if !isnothing(B)
-            # L D† · D Q keeps the local factorization intact.
-            Q = Matrix(F.Q)
-            Q .*= phases
-            B[i] = reshape(Q, l, d, r)
-        end
-        carry .*= transpose(conj.(phases)) ./ scale
-    end
-    return carry
 end
 
 function _mixed_qr_seed(action, carry, tol, direction)
@@ -563,71 +579,51 @@ function _mixed_qr_seed(action, carry, tol, direction)
     return proposed
 end
 
-function _periodic_right_orth(tensors, seed, tol, maxiter, accelerate)
+function _close_fixed_seam!(sweep!, residual, propose, seed, tol, maxiter, accelerate, side)
     carry = seed
-    for sweep in 1:maxiter
+    for iteration in 1:maxiter
         previous = carry
-        carry = _right_lq_sweep(tensors, previous)
+        carry, scale = sweep!(previous)
         # A normwise difference can hide a large relative seam error in
-        # one of the small virtual directions. Materialize isometries only
-        # for the sweep whose carry actually closes.
-        residual = norm(LowerTriangular(previous) \ (carry - previous))
-        if residual <= tol
-            B = similar(tensors)
-            _right_lq_sweep(tensors, previous, B)
-            return B
-        elseif accelerate && sweep < maxiter && sweep % 8 == 0
-            B = similar(tensors)
-            _right_lq_sweep(tensors, previous, B)
-            action = _chain_transfer_action(B, tensors; dir=:r)
-            proposed = _mixed_qr_seed(action, carry, tol, :right)
+        # one of the small virtual directions.
+        δ = residual(carry, previous)
+        δ <= tol && return scale
+        if accelerate && iteration < maxiter && iteration % 8 == 0
+            candidate = propose(carry)
+            check, _ = sweep!(candidate)
             # Arnoldi is a proposal, not a replacement for the closure test.
-            check = _right_lq_sweep(tensors, proposed)
-            norm(LowerTriangular(proposed) \ (check - proposed)) < residual && (carry = proposed)
+            residual(check, candidate) < δ && (carry = candidate)
         end
     end
-    error("periodic LQ did not close the right seam after $maxiter sweeps")
+    kind = side === :right ? "LQ" : "QR"
+    error("periodic $kind did not close the $side seam after $maxiter sweeps")
 end
 
-function _left_qr_sweep(B, seed, centers, AL=nothing)
-    carry = seed
-    for i in eachindex(B)
-        l, d, r = size(B[i])
-        r <= l*d || throw(ArgumentError("bond after site $i cannot be left-isometric at fixed dimension"))
-        block = reshape(carry * reshape(B[i], l, d*r), l*d, r)
-        F = qr!(block)
-        carry = Matrix(F.R)
-        phases, scale = _qr_phases(carry)
-        carry .*= conj.(phases) ./ scale
-        centers[i] = carry
-        if !isnothing(AL)
-            Q = F.Q[:, 1:r]
-            Q .*= transpose(phases)
-            AL[i] = reshape(Q, l, d, r)
-        end
+function _periodic_right_orth(tensors, seed, tol, maxiter, accelerate)
+    packs = Vector{Any}(undef, length(tensors))
+    scratch = _orthogonalization_products(tensors, seed)
+    sweep!(C) = _lq_sweep!(packs, scratch, tensors, C; fixed=true)
+    residual(C, previous) = norm(LowerTriangular(previous) \ (C - previous))
+    function propose(C)
+        action = _chain_transfer_action(_right_isometries(packs), tensors; dir=:r)
+        return _mixed_qr_seed(action, C, tol, :right)
     end
-    return carry
+    logscale = _close_fixed_seam!(sweep!, residual, propose, seed, tol, maxiter, accelerate, :right)
+    return _right_isometries(packs), logscale
 end
 
 function _periodic_left_centers(B, seed, tol, maxiter, accelerate)
+    packs = Vector{Any}(undef, length(B))
     centers = Vector{typeof(seed)}(undef, length(B))
-    carry = seed
-    for sweep in 1:maxiter
-        previous = carry
-        carry = _left_qr_sweep(B, previous, centers)
-        residual = norm((carry - previous) / UpperTriangular(previous))
-        if residual <= tol
-            return centers
-        elseif accelerate && sweep < maxiter && sweep % 8 == 0
-            AL = similar(B)
-            _left_qr_sweep(B, previous, centers, AL)
-            action = _left_chain_transfer_action(AL, B)
-            proposed = _mixed_qr_seed(action, carry, tol, :left)
-            check = _left_qr_sweep(B, proposed, centers)
-            norm((check - proposed) / UpperTriangular(proposed)) < residual && (carry = proposed)
-        end
+    scratch = _orthogonalization_products(B, seed)
+    sweep!(D) = (_qr_sweep!(packs, centers, scratch, B, D; fixed=true), nothing)
+    residual(D, previous) = norm((D - previous) / UpperTriangular(previous))
+    function propose(D)
+        action = _left_chain_transfer_action(_left_isometries(packs), B)
+        return _mixed_qr_seed(action, D, tol, :left)
     end
-    error("periodic QR did not close the left seam after $maxiter sweeps")
+    _close_fixed_seam!(sweep!, residual, propose, seed, tol, maxiter, accelerate, :left)
+    return centers
 end
 
 function _check_small_transfer_uniqueness(tensors;
@@ -663,7 +659,7 @@ function _restore_canonical_qr!(ψ; tol, maxiter, accelerate)
     χ = length(ψ.λ[seam])
     seed = Matrix{eltype(ψ)}(I, χ, χ)
     seed ./= norm(seed)
-    B = _periodic_right_orth(tensors, seed, tol, maxiter, accelerate)
+    B, logscale = _periodic_right_orth(tensors, seed, tol, maxiter, accelerate)
     _check_small_transfer_uniqueness(B)
     centers = _periodic_left_centers(B, seed, tol, maxiter, accelerate)
 
@@ -687,7 +683,7 @@ function _restore_canonical_qr!(ψ; tol, maxiter, accelerate)
     end
     ψ.Γ[order] = gauged
     ψ.λ[order] = spectra
-    return ψ
+    return logscale
 end
 
 # Reuse the smallest virtual bond for the fixed-point solve. Then
@@ -712,15 +708,8 @@ function _seam_transfer_matrix(tensors)
     all(A -> size(A, 3) <= 4, tensors) && return gtrm(tensors, tensors)
     T = eltype(first(tensors))
     χ = size(first(tensors), 1)
-    seed = zeros(T, χ, χ)
-    E = Matrix{T}(undef, χ^2, χ^2)
     action = _chain_transfer_action(tensors, tensors; dir=:r)
-    for i in eachindex(seed)
-        seed[i] = 1
-        E[:,i] = vec(action(seed))
-        seed[i] = 0
-    end
-    return E
+    return _materialize_linear_map(action, T, (χ, χ))
 end
 
 function _streaming_seam_sector(tensors)
@@ -743,6 +732,38 @@ function _streaming_seam_sector(tensors)
     return (; choice, scale=sqrt(weights[choice]), sectors=count(>(tol), weights))
 end
 
+# Factor a fresh local block into a carry and a row isometry. Extra
+# zero rows keep room for zero-weight directions requested by a gate.
+function _right_isometric_core!(block, mindim=1)
+    l, d, r = size(block)
+    matrix = reshape(block, l, d*r)
+    minrows = min(mindim, d*r)
+    F = if minrows > l
+        padded = zeros(eltype(block), minrows, d*r)
+        copyto!(view(padded, 1:l, :), matrix)
+        lq!(padded)
+    elseif eltype(block) <: LinearAlgebra.BlasFloat
+        lq!(matrix)
+    else
+        lq(matrix)
+    end
+    carry = Matrix(F.L)
+    core = reshape(Matrix(F.Q), size(carry, 2), d, r)
+    return core, minrows > l ? carry[1:l, :] : carry
+end
+
+# Each cut stores the left tensor and supplies the retained right factor.
+# Absorb the next core to expose one physical leg for the following cut.
+function _split_isometric_tail!(cut!, cores, block, λ)
+    for i in 1:length(cores)-1
+        λ, Vt = cut!(i, block, λ)
+        core = cores[i+1]
+        l, d, r = size(core)
+        block = reshape(Vt * reshape(core, l, d*r), length(λ), d, r)
+    end
+    return block
+end
+
 function _streaming_split(tensors, left, right, weights, λ; maxdim, cutoff, renormalize)
     n = length(tensors)
     T = promote_type(eltype(first(tensors)), eltype(left), eltype(right))
@@ -756,43 +777,34 @@ function _streaming_split(tensors, left, right, weights, λ; maxdim, cutoff, ren
     carry = right .* transpose(weights)
     for i in n:-1:2
         a, d, b = size(tensors[i])
-        block = reshape(reshape(tensors[i], a*d, b) * carry, a, :)
-        F = lq!(block)
-        carry = Matrix(F.L)
-        out[i] = reshape(Matrix(F.Q), size(carry, 2), d, :)
+        block = reshape(reshape(tensors[i], a*d, b) * carry, a, d, :)
+        out[i], carry = _right_isometric_core!(block)
     end
     a, d, b = size(first(tensors))
     block = reshape(reshape(first(tensors), a*d, b) * carry, a, :)
-    block = (λ .* left) * block
-    previous = λ
-    for i in 1:n-1
-        a, d = length(previous), size(tensors[i], 2)
-        U, S, Vt = svd_trim(reshape(block, a*d, :); maxdim, svd_min=cutoff, renormalize)
-        A = reshape(U, a, d, :)
+    block = reshape((λ .* left) * block, length(λ), d, :)
+    out[n] = _split_isometric_tail!(out, block, λ) do i, local_block, previous
+        # The first center already includes its seam weight.
+        i > 1 && tensor_lmul!(previous, local_block)
+        left_dim, physical_dim, tail_dim = size(local_block)
+        matrix = reshape(local_block, left_dim*physical_dim, tail_dim)
+        U, S, Vt = svd_trim(matrix; maxdim, svd_min=cutoff, renormalize)
+        A = reshape(U, left_dim, physical_dim, :)
         tensor_lmul!(_safe_reciprocal(previous; rtol=eps(Float64)), A)
         tensor_rmul!(A, S)
         out[i] = A
         spectra[i] = S
-
-        Q = out[i+1]
-        dnext, b = size(Q,2), size(Q,3)
-        block = Vt * reshape(Q, size(Q,1), :)
-        if i < n - 1
-            block .*= S
-        else
-            out[n] = reshape(block, length(S), dnext, b)
-        end
-        previous = S
+        return S, Vt
     end
     return out, spectra
 end
 
 function _schmidt_canonical_streaming(tensors, S;
-        maxdim, cutoff, renormalize, noninjective, symmetry_break, tol, maxiter)
+        maxdim, cutoff, renormalize, noninjective, symmetry_break, tol, maxiter, retry_qr=false)
     n = length(tensors)
     if n == 1
         return schmidt_canonical(tensors, S; maxdim, cutoff, renormalize, noninjective,
-                                 symmetry_break, tol, maxiter)
+                                 symmetry_break, tol, maxiter, retry_qr)
     end
     S_in = _sanitize_schmidt_values(S)
     seam_idx = argmin([size(A, 3) for A in tensors])
@@ -862,9 +874,55 @@ function _schmidt_canonical_streaming(tensors, S;
     isfinite(scale) && scale > 0 || throw(ArgumentError("canonical!: invalid left transfer environment"))
     L = Hermitian((L + L') / (2*scale))
 
-    left, right, weights, λ = _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize)
+    left, right, weights, λ = _canonical_seam(R, L, S_in; maxdim, cutoff, renormalize,
+        retry_qr=retry_qr && (isnothing(degeneracy) || !degeneracy.degenerate))
     return _streaming_split(tensors, left, Sinv .* right, weights, λ;
                             maxdim, cutoff, renormalize)
+end
+
+function _split_canonical_cell(split, tensors, spectra;
+        maxdim, cutoff, renormalize, noninjective, symmetry_break, tol, maxiter)
+    options = (; maxdim, cutoff, renormalize, noninjective, symmetry_break, tol, maxiter)
+    try
+        return split(tensors, spectra[end]; options..., retry_qr=true)
+    catch err
+        err isa _CanonicalMetricRankLoss || rethrow()
+    end
+
+    trial = iMPS(copy(tensors), copy(spectra), length(tensors))
+    logscale = _rebalance_canonical_cell!(trial; tol, maxiter)
+    if all(λ -> length(λ) <= maxdim && last(λ) >= cutoff, trial.λ)
+        out, weights = trial.Γ, trial.λ
+    else
+        out, weights = split(trial.Γ, trial.λ[end]; maxdim, cutoff, renormalize,
+                             noninjective=:ignore, symmetry_break=:none, tol, maxiter)
+    end
+    if !renormalize && trial.n > 1
+        scale = exp(logscale / trial.n)
+        isfinite(scale) && scale > 0 || throw(ArgumentError("canonical!: invalid retained scale"))
+        for A in out
+            A .*= scale
+        end
+    end
+    return out, weights
+end
+
+function _rebalance_canonical_cell!(trial; tol, maxiter)
+    try
+        return _restore_canonical_qr!(trial; tol, maxiter, accelerate=true)
+    catch err
+        # Relative closure of a triangular carry can be ill-conditioned
+        # even when the physical right and left environments are accurate.
+        # Retain an explicit sweep budget when the caller supplies one.
+        isnothing(maxiter) && err isa Union{ErrorException,LAPACKException} || rethrow()
+    end
+    tensors, spectra, logscale = _mixed_canonical(trial.Γ; reduce=false, orth_tol=tol)
+    trial.Γ .= tensors
+    trial.λ .= spectra
+    threshold = max(10 * something(tol, _ORTH_FLOOR), 100eps(real(eltype(trial))))
+    _check_restored_gauge(trial, threshold) ||
+        error("canonical!: QR/LQ rebalancing failed the Schmidt-environment checks")
+    return logscale
 end
 #---------------------------------------------------------------------------------------------------
 #=

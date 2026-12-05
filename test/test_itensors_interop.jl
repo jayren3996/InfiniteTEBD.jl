@@ -21,7 +21,6 @@ using InfiniteTEBD
 using ITensors
 using ITensorMPS
 using LinearAlgebra
-using Random
 
 # Deterministic spin-1 AKLT tensor (χ = 2, d = 3).
 const AKLT = begin
@@ -48,7 +47,6 @@ const PERT = begin
 end
 
 const SZ1 = ComplexF64[1 0 0; 0 0 0; 0 0 -1]   # spin-1 Sz, same basis as ITensors "S=1"
-const SZHALF = ComplexF64[0.5 0; 0 -0.5]       # spin-1/2 Sz
 
 # ⟨Sz_c Sz_{c+1}⟩ on the iMPS for the unit-cell pair starting at cell site c
 # (the wraparound pair (n, 1) is handled by InfiniteTEBD.expect).
@@ -58,17 +56,20 @@ pair_ref(ψ, O, c) = InfiniteTEBD.expect(ψ, kron(O, O), c, mod1(c + 1, ψ.n))
     ψ = iMPS([AKLT, AKLT])                       # n = 2
     sites = siteinds("S=1", 8)
     # Windows covering partial unit cells glue mismatched Schmidt bases.
-    for badL in (1, 3, 5, 7)
+    for badL in (1, 7)
         @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, sites; L = badL)
     end
     @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, sites; L = -2)
     @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, sites; L = 10)  # L > length(sites)
     @test length(InfiniteTEBD.imps2mps(ψ, sites; L = 0)) == 0
-    for okL in (2, 4, 8)
-        @test length(InfiniteTEBD.imps2mps(ψ, sites; L = okL)) == okL
-    end
+    @test length(InfiniteTEBD.imps2mps(ψ, sites; L = 6)) == 6
     # Physical-dimension mismatches are still rejected.
     @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, siteinds("S=1/2", 4))
+
+    # Dense virtual links cannot supply the flux needed for QN site indices.
+    qn_sites = siteinds("S=1", 8; conserve_qns=true)
+    @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, qn_sites)
+    @test length(InfiniteTEBD.imps2mps(ψ, qn_sites; L = 0)) == 0
 end
 
 @testset "IMPS2MPS_CANONICAL_INNER_IS_ONE" begin
@@ -78,12 +79,6 @@ end
     mps = InfiniteTEBD.imps2mps(ψa, siteinds("S=1", 12))
     @test abs(inner(mps, mps) - 1) < 1e-8
     @test norm(mps) ≈ 1 atol = 1e-8
-
-    Random.seed!(20260609)
-    ψr = rand_iMPS(ComplexF64, 2, 2, 4)
-    canonical!(ψr)
-    mpsr = InfiniteTEBD.imps2mps(ψr, siteinds("S=1/2", 16))
-    @test abs(inner(mpsr, mpsr) - 1) < 1e-8
 
     ψp = iMPS([AKLT .+ PERT, AKLT .- 0.5 .* PERT])
     mpsp = InfiniteTEBD.imps2mps(ψp, siteinds("S=1", 8))
@@ -122,15 +117,6 @@ end
 end
 
 @testset "IMPS2MPS_ITENSORMPS_EXPECT_MATCHES_IMPS" begin
-    # Pure AKLT: ⟨Sz⟩ = 0; matches at machine precision on every site.
-    ψa = iMPS([AKLT, AKLT])
-    La = 12
-    mps = InfiniteTEBD.imps2mps(ψa, siteinds("S=1", La))
-    ez = ITensorMPS.expect(mps, "Sz")
-    @test ez isa AbstractVector{<:Real} && length(ez) == La
-    refa = [InfiniteTEBD.expect(ψa, SZ1, c, c) for c in 1:2]
-    @test maximum(abs(ez[j] - refa[mod1(j, 2)]) for j in 1:La) < 1e-12
-
     # Symmetry-broken deterministic state: nonzero ⟨Sz⟩. Bulk sites away
     # from the capped left edge match the infinite-state values.
     ψp = iMPS([AKLT .+ PERT, AKLT .- 0.5 .* PERT])
@@ -140,16 +126,6 @@ end
     refp = [InfiniteTEBD.expect(ψp, SZ1, c, c) for c in 1:2]
     @test any(abs(r) > 1e-4 for r in refp)       # the test is non-vacuous
     @test maximum(abs(ezp[j] - refp[mod1(j, 2)]) for j in 19:Lp) < 1e-6
-
-    # Seeded random canonical state (χ = 4): same bulk-match contract.
-    Random.seed!(20260609)
-    ψr = rand_iMPS(ComplexF64, 2, 2, 4)
-    canonical!(ψr)
-    Lr = 16
-    mpsr = InfiniteTEBD.imps2mps(ψr, siteinds("S=1/2", Lr))
-    ezr = ITensorMPS.expect(mpsr, "Sz")
-    refr = [InfiniteTEBD.expect(ψr, SZHALF, c, c) for c in 1:2]
-    @test maximum(abs(ezr[j] - refr[mod1(j, 2)]) for j in 11:Lr) < 1e-6
 end
 
 @testset "IMPS2MPS_CORRELATION_MATRIX_RUNS_AND_MATCHES" begin

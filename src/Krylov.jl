@@ -48,49 +48,16 @@ Returns:
 - The transformed matrix.
 
 Notes:
-- This is a low-level building block for fixed-point and transfer-matrix
-  computations.
+- The tensors enter as supplied. The right action orders virtual pairs as
+  `(KL, KU)` and the left action orders them as `(KU, KL)`.
 """
 function kraus(
     KL::AbstractArray{<:Number, 3}, KU::AbstractArray{<:Number, 3},
     ρ::AbstractMatrix; dir::Symbol=:r
 )
-    if dir == :r
-        @tensor out[:] := KL[-1, 3, 1] * ρ[1, 2] * KU[-2, 3, 2]
-    elseif dir == :l
-        @tensor out[:] := KU[1, 3, -1] * ρ[1, 2] * KL[2, 3, -2]
-    else
-        error("Illegal direction: $dir.")
-    end
-    out
-end
-#---------------------------------------------------------------------------------------------------
-"""
-    kraus_mat(KL, KU; dir=:r)
-
-Matrix representation of the Kraus-like transfer map defined by `KL` and `KU`.
-
-Parameters:
-- `KL`, `KU`
-  Left and right local tensors defining the map.
-
-Keyword arguments:
-- `dir=:r`
-  Direction of the action, matching [`kraus`](@ref).
-
-Returns:
-- Dense matrix representation of the linear map acting on vectorized matrices.
-"""
-function kraus_mat(KL::AbstractArray{<:Number, 3}, KU::AbstractArray{<:Number, 3}; dir::Symbol=:r)
-    if dir == :r
-        @tensor out[:] := KL[-1, 1, -3] * KU[-2, 1, -4]
-    elseif dir == :l
-        @tensor out[:] := KU[-3, 1, -1] * KL[-4, 1, -2]
-    else
-        error("Illegal direction: $dir.")
-    end
-    a, b, c, d = size(out)
-    reshape(out, (a*b, c*d))
+    dir === :r && return _apply_site_transfer(KU, KL, ρ, :r, transpose)
+    dir === :l && return _apply_site_transfer(KL, KU, ρ, :l, transpose)
+    error("Illegal direction: $dir.")
 end
 #---------------------------------------------------------------------------------------------------
 """

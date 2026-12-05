@@ -118,6 +118,59 @@ end
     @test constraint_leakage(_tile(full, 3), _BLK) == Inf
 end
 
+@testset "Blockade leakage below the quadratic underflow scale" begin
+    for (T, amplitudes) in ((Float32, Float32[1e-20, 1e-23, nextfloat(0.0f0)]),
+                            (Float64, [1e-156, 1e-170, nextfloat(0.0)]))
+        for δ in amplitudes
+            # For the product tensor (δ, 1), the Perron root divided by δ
+            # tends to 1. Corrections are below machine precision here.
+            expected = -log(Float64(δ)) / 2
+            for n in (1, 8, 120)
+                ψ = product_iMPS(T, fill(T[δ, 1], n))
+                @test constraint_leakage(ψ, Blockade()) ≈ expected atol=1e-12
+            end
+        end
+
+        # A noncanonical, period-two cell with local dimension three and
+        # the first basis state occupied. The only allowed configuration
+        # has the second site occupied and the first unoccupied.
+        δ = T === Float32 ? T(1e-23) : T(1e-170)
+        ψ = product_iMPS(T, [T[1, δ, 0], T[1, 0, 0]])
+        ψ.Γ[1] .*= T(7)
+        ψ.Γ[2] ./= T(4)
+        @test constraint_leakage(ψ, Blockade(1)) ≈ -log(Float64(δ)) / 2 atol=1e-7
+
+        # The virtual environments are proportional to the identity, so
+        # these two unitary Kraus operators give the same analytic radius
+        # as the uniform product fixture, but use the correlated solver.
+        A = zeros(Complex{T}, 2, 2, 2)
+        A[:, 1, :] = δ * T[0 1; 1 0]
+        A[:, 2, :] = T[1 0; 0 -1]
+        ψ = iMPS([A], [T[1, 1]], 1)
+        @test constraint_leakage(ψ, Blockade()) ≈ -log(Float64(δ)) / 2 atol=1e-12
+        @test constraint_leakage(_tile(ψ, 2), Blockade()) ≈ -log(Float64(δ)) / 2 atol=1e-12
+        G = Diagonal(T[2, 0.25])
+        B = copy(A)
+        for s in axes(A, 2)
+            B[:, s, :] = G \ (A[:, s, :] * G)
+        end
+        gauged = iMPS([B], [T[1, 1]], 1)
+        @test constraint_leakage(gauged, Blockade()) ≈ -log(Float64(δ)) / 2 atol=1e-12
+    end
+end
+
+@testset "Exact MPO and positive transfer support nonstandard site spaces" begin
+    b = Blockade(3)
+    state = product_iMPS(ComplexF64, [[1, 1, 1]])
+    ref = constraint_leakage(state, b)
+    @test constraint_leakage(state, iMPO(b, 1; d=3)) ≈ ref atol=1e-13
+    for scale in (1e-170, 1e170)
+        scaled = deepcopy(state)
+        scaled.Γ[1] .*= scale
+        @test constraint_leakage(scaled, b) ≈ ref atol=1e-13
+    end
+end
+
 @testset "scarfinder_step!: static inputs validated before mutation" begin
     ψ0 = apply!(CDPXP.product([cos(0.35), sin(0.35)], 2), _PMPO)
     e = energy_density(ψ0, CDPXP.terms())

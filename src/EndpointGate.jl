@@ -135,33 +135,29 @@ function _endpoint_right_cores(tensors, right_ops, ::Type{T}, middle, mindim) wh
     dl, d, dr = size(last_tensor)
     block = Array{T}(undef, w * dl, d, dr)
     for k in 1:w
-        block[(k-1)*dl+1:k*dl, :, :] .= tensor_umul(right_ops[k], last_tensor)
+        _physical_leg_mul!(view(block, (k-1)*dl+1:k*dl, :, :), right_ops[k], last_tensor)
     end
     # Right-isometrize the gated interval without forming its physical
     # tensor. LQ is untruncated. The carry connects the MPO channels to
     # the next site; an intermediate physical leg only sees the identity.
     for i in n:-1:2
-        l, d, r = size(block)
-        matrix = reshape(block, l, d * r)
-        minrows = min(mindim, d * r)
-        if minrows > l
-            # Preserve the available zero-weight directions when mindim
-            # requests them. Only the original channel rows are propagated.
-            padded = zeros(T, minrows, d * r)
-            copyto!(view(padded, 1:l, :), matrix)
-            factor = lq!(padded)
-        else
-            factor = lq(matrix)
-        end
-        carry = Matrix(factor.L)
-        cores[i] = reshape(Matrix(factor.Q), size(carry, 2), d, r)
-        size(carry, 1) > l && (carry = carry[1:l, :])
+        cores[i], carry = _right_isometric_core!(block, mindim)
         i == 2 && return cores, carry
 
         A = tensors[i-1]
         dl, d, dr = size(A)
         q = size(carry, 2)
         block = Array{T}(undef, dl * w, d, q)
+        if T <: LinearAlgebra.BlasFloat && A isa Array{T,3} && (isnothing(middle) || i != 3)
+            # The physical leg is unchanged. Write each product into the
+            # corresponding strided slice instead of scattering a temporary.
+            for k in 1:w, s in 1:d
+                rows = (k-1)*dr+1:k*dr
+                dest = view(block, (k-1)*dl+1:k*dl, s, :)
+                mul!(dest, view(A, :, s, :), view(carry, rows, :))
+            end
+            continue
+        end
         for k in 1:w
             rows = (k-1)*dr+1:k*dr
             # The controlled three-site gate is I + P_L ⊗ (U - I) ⊗ P_R.
@@ -190,14 +186,9 @@ function _endpoint_mpo!(ψ, gate::EndpointGate, inds; maxdim, mindim, truncerr, 
     stats = BondStat[]
     # Split from the same end as the contiguous dense kernel. Because the
     # remaining cores are right-isometric, these SVDs see the same cut spectra.
-    for i in 1:length(inds)-1
-        tensor_lmul!(λ, block)
-        l, d, r = size(block)
-        U, S, Vt, choice = _svd_truncate_by_error(reshape(block, l*d, r);
+    ψ.Γ[last(inds)] = _split_isometric_tail!(cores, block, λ) do i, local_block, previous
+        A, S, Vt, choice = _inverse_free_gate_cut(local_block, previous;
             maxdim, mindim, truncerr, svd_min, renormalize)
-        A = reshape(U, l, d, :)
-        tensor_lmul!(_safe_reciprocal(λ), A)
-        tensor_rmul!(A, S)
         bond = inds[i]
         ψ.Γ[bond], ψ.λ[bond] = A, S
         if return_stats
@@ -205,12 +196,8 @@ function _endpoint_mpo!(ψ, gate::EndpointGate, inds; maxdim, mindim, truncerr, 
                 choice.discarded_weight, choice.saturated, choice.target_met,
                 choice.smallest_kept_sv, choice.largest_discarded_sv))
         end
-        core = cores[i+1]
-        _, d, r = size(core)
-        block = reshape(Vt * reshape(core, :, d*r), length(S), d, r)
-        λ = S
+        return S, Vt
     end
-    ψ.Γ[last(inds)] = block
     return stats
 end
 
@@ -247,15 +234,14 @@ function _finish_endpoint_update!(ψ, trial, inds, stats, controls; recanonicali
     recanonicalize && canonical!(trial; maxdim=controls.maxdim, cutoff=controls.svd_min,
                                   renormalize=controls.renormalize)
     isnothing(gauge) || restore_canonical!(trial; method=gauge)
-    ψ.Γ .= trial.Γ
-    ψ.λ .= trial.λ
+    _commit_imps!(ψ, trial)
     return controls.return_stats ? (ψ, _gate_update_stats(first(inds), last(inds), stats)) : ψ
 end
 
 function _apply_factored_endpoint!(ψ, gate, inds, controls; middle=nothing, recanonicalize, gauge)
     # The kernel replaces tensors and spectra, so copying their containers
     # suffices to keep the input intact until the update and gauge checks pass.
-    trial = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+    trial = _stage_imps(ψ)
     stats = _endpoint_mpo!(trial, gate, inds; controls..., middle)
     return _finish_endpoint_update!(ψ, trial, inds, stats, controls; recanonicalize, gauge)
 end
@@ -270,8 +256,7 @@ two ends. [`ControlledGate`](@ref) requires a three-site interval.
 The usual truncation controls apply to the state. Set the operator Schmidt
 cutoff `op_rtol` when constructing an `EndpointGate`.
 `return_stats=true` reports local bond cuts in sweep order.
-`recanonicalize=true` runs `canonical!` after an endpoint update or after
-a controlled update that crosses the cell seam. This can truncate bonds
+`recanonicalize=true` runs `canonical!` after the update. This can truncate bonds
 outside the interval and is excluded from the local cut statistics. Use
 `gauge=:auto` (or `:gram` or `:qr`) for fixed-dimension gauge restoration.
 """
@@ -292,7 +277,6 @@ function applygate!(ψ::DenseIMPS, gate::Union{EndpointGate,ControlledGate}, i::
         size(middle) == (d, d) ||
             throw(DimensionMismatch("central gate dimension must match the central site"))
         _check_gate_eltype(ψ, middle)
-        recanonicalize = recanonicalize && last(inds) < first(inds)
     else
         ends, middle = gate, nothing
         _check_endpoint_dimensions(ψ, ends, inds)
@@ -344,7 +328,7 @@ function apply_endpoint_gate!(ψ::DenseIMPS, G::AbstractMatrix, i::Integer, j::I
 
     all(k -> size(ψ.Γ[k], 2) == dl, inds) || throw(ArgumentError(
         "the SWAP route requires equal physical dimensions along the interval"))
-    trial = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+    trial = _stage_imps(ψ)
     stats = BondStat[]
     for k in length(inds)-1:-1:2
         append!(stats, _endpoint_swap!(trial, inds[k], inds[k+1]; controls...))
@@ -388,4 +372,96 @@ function expect(ψ::DenseIMPS, op::EndpointGate, i::Integer, j::Integer)
         total += dot(weights, diag(ρ))
     end
     return real(total)
+end
+
+# The coefficients are paired bilinearly with the left operator: the bra
+# conjugation and incoming Schmidt weights are both in `weighted`.
+function _endpoint_left_coefficients(A, weighted, env)
+    l, d, r = size(A)
+    propagated = reshape(reshape(A, l*d, r) * env, l, d, r)
+    coefficients = zeros(eltype(propagated), d, d)
+    for b in axes(A, 3)
+        mul!(coefficients, view(weighted, :, :, b)', view(propagated, :, :, b), true, true)
+    end
+    return coefficients
+end
+
+_endpoint_pairing(L, C) = sum(k -> L[k] * C[k], eachindex(L, C))
+
+"""
+    expect(ψ, ops::AbstractVector{<:EndpointGate}, i, j)
+
+Measure several factored two-site operators at the same endpoints of a
+Schmidt-canonical dense iMPS. Results are real and follow the order of `ops`.
+The support obeys the same periodic interval convention as the scalar method.
+
+Within this call, operators sharing the same right factor matrix can reuse
+its contraction through the intervening sites. For batches with at least
+`d_right^2` distinct right factors, the dense BLAS path propagates a basis of
+right-end operators and reuses it across the whole batch.
+"""
+function expect(ψ::DenseIMPS, ops::AbstractVector{<:EndpointGate}, i::Integer, j::Integer)
+    T = eltype(ψ)
+    isempty(ops) && return real(T)[]
+    scalar(op) = expect(ψ, op, i, j)
+    inds = _endpoint_indices(ψ, i, j)
+    weights = abs2.(ψ.λ[mod1(first(inds)-1, ψ.n)])
+    if !(T <: LinearAlgebra.BlasFloat) || promote_type(T, eltype(weights)) !== T
+        return map(scalar, ops)
+    end
+
+    cache = IdDict{AbstractMatrix,Union{Nothing,Matrix{T}}}()
+    for op in ops
+        _check_endpoint_dimensions(ψ, op, inds)
+        for (L, R) in zip(op.left, op.right)
+            if promote_type(T, eltype(L), eltype(R)) !== T ||
+               Base.has_offset_axes(L) || Base.has_offset_axes(R)
+                return map(scalar, ops)
+            end
+            cache[R] = nothing
+        end
+    end
+
+    A, B = ψ.Γ[first(inds)], ψ.Γ[last(inds)]
+    weighted = A .* reshape(weights, :, 1, 1)
+    middle = ψ.Γ[inds[2:end-1]]
+    workspace = isempty(middle) ? nothing : ChainTransferWorkspace(middle, middle)
+    function left_coefficients(seed)
+        env = isnothing(workspace) ? seed : apply_chain_transfer!(workspace, middle, middle, seed)
+        return _endpoint_left_coefficients(A, weighted, env)
+    end
+
+    d_right = size(B, 2)
+    if length(cache) >= d_right^2
+        # The input to each sweep is B_v B_t†, the right insertion for the
+        # matrix unit with nonzero entry at (t,v).
+        basis = Matrix{Matrix{T}}(undef, d_right, d_right)
+        seed = Matrix{T}(undef, size(B, 1), size(B, 1))
+        for v in 1:d_right, t in 1:d_right
+            mul!(seed, view(B, :, v, :), view(B, :, t, :)')
+            basis[t, v] = left_coefficients(seed)
+        end
+        return map(ops) do op
+            total = zero(T)
+            for (L, R) in zip(op.left, op.right), k in CartesianIndices(basis)
+                total += R[k] * _endpoint_pairing(L, basis[k])
+            end
+            real(total)
+        end
+    end
+
+    χr = size(B, 3)
+    boundary = Matrix{T}(I, χr, χr)
+    return map(ops) do op
+        total = zero(T)
+        for (L, R) in zip(op.left, op.right)
+            coefficients = cache[R]
+            if isnothing(coefficients)
+                seed = apply_transfer(B, tensor_umul(R, B), boundary)
+                coefficients = cache[R] = left_coefficients(seed)
+            end
+            total += _endpoint_pairing(L, coefficients)
+        end
+        real(total)
+    end
 end

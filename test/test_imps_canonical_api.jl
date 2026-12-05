@@ -104,6 +104,45 @@ end
     @test_throws ArgumentError canonical!(psi; cutoff=-1e-12)
     @test_throws ArgumentError canonical!(psi; noninjective=:invalid)
     @test_throws ArgumentError canonical!(psi; symmetry_break=:invalid)
+    @test_throws ArgumentError iMPS([zeros(1, 2, 1)])
+end
+
+@testset "CANONICAL_BALANCES_RESOLVABLE_SCHMIDT_SUPPORT" begin
+    X = [0.0 1.0; 1.0 0.0]
+    for d in (2, 3)
+        # Unequal physical dimensions use the streaming split. The entangled
+        # dimer straddles the seam between site 2 and site 1 of the next cell.
+        Xd = zeros(d, d)
+        Xd[1:2, 1:2] = X
+        XX = kron(Xd, X)
+        for (p, q, gauge) in ((sqrt(1 - 1e-10), 1e-5, 1.0),
+                              (inv(sqrt(2)), inv(sqrt(2)), 1e-4))
+            A = zeros(2, 2, 1)
+            B = zeros(1, d, 2)
+            A[1, 1, 1], A[2, 2, 1] = 1, inv(gauge)
+            B[1, 1, 1], B[1, 2, 2] = p, q * gauge
+            state = iMPS(Float64, [A, B]; renormalize=false)
+            canonical!(state; maxdim=2, cutoff=0)
+            @test length.(state.λ) == [1, 2]
+            @test state.λ[2] ≈ [p, q] atol=1e-12
+            @test expect(state, XX, 2, 3) ≈ 2p*q atol=1e-12
+            @test right_canonical_error(state) < 1e-10
+            @test inner_product(state) ≈ 1 atol=1e-12
+
+            scale = 1.7
+            scaled = iMPS(Float64, [scale .* A, scale .* B]; renormalize=false)
+            canonical!(scaled; maxdim=2, cutoff=0, renormalize=false)
+            @test inner_product(scaled) ≈ scale^4 rtol=1e-10
+            @test scaled.λ[2] ≈ [p, q] atol=1e-12
+
+            for (maxdim, cutoff) in ((1, 0.0), (2, 0.9))
+                truncated = iMPS(Float64, [A, B]; renormalize=false)
+                canonical!(truncated; maxdim, cutoff)
+                @test length.(truncated.λ) == [1, 1]
+                @test inner_product(truncated) ≈ 1 atol=1e-12
+            end
+        end
+    end
 end
 
 @testset "CANONICAL_STABILITY_EDGE_CASES" begin
@@ -406,6 +445,21 @@ end
     @test singular.Γ == before.Γ && singular.λ == before.λ
 end
 
+@testset "GRAM_RESTORATION_IS_INVARIANT_TO_INPUT_SCALE" begin
+    A = zeros(2, 2, 2)
+    A[:, 1, :] = [1.0 0.0; 0.0 2.0]
+    A[:, 2, :] = [0.0 sqrt(2); sqrt(3) 0.0]
+    reference = restore_canonical!(iMPS(Float64, [A]; renormalize=false))
+    for (scale, n) in ((1e-8, 1), (1e-40, 6), (1e-160, 1))
+        scaled = iMPS(Float64, fill(scale .* A, n); renormalize=false)
+        @test restore_canonical!(scaled) === scaled
+        @test inner_product(fill(reference.Γ[1], n), scaled.Γ) ≈ 1 atol=1e-12
+        @test inner_product(scaled) ≈ 1 atol=1e-12
+        @test right_canonical_error(scaled) < 1e-12
+        @test all(λ -> isapprox(λ, reference.λ[1]; atol=1e-12), scaled.λ)
+    end
+end
+
 @testset "STREAMING_CANONICAL_MATCHES_GROUPED_CUTS" begin
     rng = MersenneTwister(533)
     dims = [4, 2, 4, 3, 4, 4]  # The fastest transfer solve is off the original seam.
@@ -485,13 +539,13 @@ end
     @test right_canonical_error(ψ) < 1e-9
     @test inner_product(ψ) ≈ 1 atol=1e-10
 
-    # Recanonicalizing across the seam and adaptive updates both delegate
-    # to the same bounded-memory canonical! path.
+    # Explicit recanonicalization uses the bounded-memory canonical! path,
+    # including when a gate wraps through the seam.
     X = ComplexF64[0 1 0 0; 1 0 0 0; 0 0 0 1; 0 0 1 0]
     G = exp(-0.02im * kron(X, X))
     applygate!(ψ, G, n, 1; maxdim=3, recanonicalize=true)
     @test right_canonical_error(ψ) < 1e-9
-    evolve!(ψ, [(G, 1, 2)], 1; maxdim=3, chi_policy=:adaptive)
+    evolve!(ψ, [(G, 1, 2)], 1; maxdim=3, recanonicalize=true)
     @test right_canonical_error(ψ) < 1e-9
 
     large_product = product_iMPS(ComplexF64, fill([1, 1im, 0, 0], 48))

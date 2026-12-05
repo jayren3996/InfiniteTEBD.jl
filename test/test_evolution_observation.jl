@@ -50,14 +50,14 @@ end
     @test_throws ArgumentError evolve!(initial, gates, 1; return_stats=:unknown)
 end
 
-@testset "Layer samples preserve merged and adaptive gate schedules" begin
+@testset "Layer samples preserve merged gate schedules" begin
     rng = MersenneTwister(78)
     initial = rand_iMPS(rng, ComplexF64, 4, 2, 2)
     X = [0.0 1.0; 1.0 0.0]
     Z = Diagonal([1.0, -1.0])
     layers = [[(kron(X, X), 4, 1)], [(kron(Z, X), 1, 2)]]
-    for (trotter, chi_policy) in ((:second, :fixed), (:fourth, :adaptive), (:fourth_opt, :fixed))
-        opts = (; maxdim=3, trotter, chi_policy)
+    for trotter in (:second, :fourth, :fourth_opt)
+        opts = (; maxdim=3, trotter)
         samples = Tuple[]
         observe(ψ, k, s) = push!(samples, (k, deepcopy(ψ), s))
         ψ, stats = evolve!(deepcopy(initial), layers, 0.16, 3; opts..., observe, return_stats=true)

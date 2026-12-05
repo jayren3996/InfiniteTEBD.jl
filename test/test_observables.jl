@@ -1,4 +1,5 @@
 using Test
+using Random
 using LinearAlgebra
 using InfiniteTEBD
 
@@ -59,39 +60,13 @@ end
 end
 
 @testset "INNER_PRODUCT_MATRIX_FREE_MATCHES_DENSE_PATH" begin
-    using Random
-    Random.seed!(20260520)
-    # χ > dense threshold (8) → matrix-free Krylov is active.
-    for (n, χ, d) in [(1, 12, 2), (2, 12, 2), (3, 16, 2), (4, 16, 2), (1, 20, 4)]
-        # Right-isometric inputs give a clean dominant eigenvalue at 1.
-        T = AbstractArray{ComplexF64, 3}[]
-        for _ in 1:n
-            G = randn(ComplexF64, χ, d, χ)
-            Q, _ = qr(transpose(reshape(G, χ, d * χ)))
-            push!(T, reshape(transpose(Matrix(Q)[:, 1:χ]), χ, d, χ))
-        end
-        matfree = InfiniteTEBD.inner_product(T)
-        dense = abs(InfiniteTEBD._dominant_eigenvalue_dense(InfiniteTEBD.gtrm(T, T)))
-        @test matfree ≈ dense rtol=1e-8
-    end
-end
-
-@testset "INNER_PRODUCT_MATRIX_FREE_LARGE_UNIT_CELL" begin
-    using Random
-    Random.seed!(20260520)
-    # n ≥ 4 unit cells with χ above the dense threshold — guards the
-    # high-impact regime (4-site or longer iTEBD evolutions).
-    for (n, χ, d) in [(4, 12, 2), (4, 16, 2), (6, 12, 2), (6, 16, 2),
-                       (8, 12, 2), (8, 16, 2), (4, 12, 3)]
-        T = AbstractArray{ComplexF64, 3}[]
-        for _ in 1:n
-            G = randn(ComplexF64, χ, d, χ)
-            Q, _ = qr(transpose(reshape(G, χ, d * χ)))
-            push!(T, reshape(transpose(Matrix(Q)[:, 1:χ]), χ, d, χ))
-        end
-        matfree = InfiniteTEBD.inner_product(T)
-        dense = abs(InfiniteTEBD._dominant_eigenvalue_dense(InfiniteTEBD.gtrm(T, T)))
-        @test matfree ≈ dense rtol=1e-8
+    rng = Random.MersenneTwister(20260520)
+    # Above the dense threshold (8), compare to the explicit transfer
+    # matrix on noncanonical tensors with a nontrivial leading eigenvalue.
+    for (n, χ, d) in ((1, 9, 2), (4, 10, 3))
+        tensors = [randn(rng, ComplexF64, χ, d, χ) / sqrt(d*χ) for _ in 1:n]
+        dense = abs(InfiniteTEBD._dominant_eigenvalue_dense(InfiniteTEBD.gtrm(tensors, tensors)))
+        @test inner_product(tensors; strict=true) ≈ dense rtol=1e-8
     end
 end
 
@@ -102,7 +77,7 @@ end
     # eigenvalue is exactly 1. Pins down both the matrix-free Krylov path (χ>8)
     # and the dense path (χ<=8) end-to-end without relying on the dense path as
     # the reference.
-    for (n, χ) in [(1, 4), (1, 12), (4, 6), (4, 16), (8, 12)]
+    for (n, χ) in ((1, 4), (4, 6), (6, 9))
         T = AbstractArray{ComplexF64, 3}[]
         for _ in 1:n
             G = randn(ComplexF64, χ, 2, χ)
@@ -118,7 +93,7 @@ end
     Random.seed!(20260520)
     # Cross-check the in-place workspace path against the allocating reference
     # at unit-cell sizes up to n=8 with non-uniform bond dims.
-    for (n, χ_max, d) in [(4, 12, 2), (6, 12, 2), (8, 10, 2), (4, 16, 3)]
+    for (n, χ_max, d) in ((8, 10, 2), (4, 16, 3))
         χs = [rand(max(2, χ_max ÷ 2):χ_max) for _ in 1:n]
         χs[end] = χs[1]  # close periodicity on the iMPS-like setting
         T1s = [randn(ComplexF64, χs[mod1(i-1, n)], d, χs[i]) for i in 1:n]

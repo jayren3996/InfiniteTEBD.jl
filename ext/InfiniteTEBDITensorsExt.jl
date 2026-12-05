@@ -1,7 +1,7 @@
 module InfiniteTEBDITensorsExt
 
 using InfiniteTEBD: iMPS
-using ITensors: ITensor, Index, dim
+using ITensors: ITensor, Index, dim, hasqns
 using ITensorMPS: MPS
 import InfiniteTEBD: imps2mps
 
@@ -15,6 +15,9 @@ function imps2mps(ψ::iMPS, s; L::Integer=length(s))
         "covering a partial unit cell would glue mismatched Schmidt bases at its edge"))
 
     sites = collect(Iterators.take(s, L))
+    any(hasqns, sites) && throw(ArgumentError(
+        "imps2mps requires site indices without quantum numbers. " *
+        "Use siteinds(...; conserve_qns=false) for the dense ITensorMPS window."))
     links = [Index(size(ψ.Γ[mod1(i, ψ.n)], 3), "Link,l=$i") for i in 1:L]
     # Fresh dimension-1 marker index for the capped left boundary. It must be
     # distinct from every other Index so the first tensor never self-contracts,

@@ -23,22 +23,18 @@ const _CONTROLLED_DETECT_TOL = 1e-14
 
 # Recognize a controlled-center layer: one three-site gate on a two-site cell, local
 # dimension 2, diagonal (to `_CONTROLLED_DETECT_TOL` relative) in its outer sites.
-function _detect_controlled_center(terms, n, d)
-    (n == 2 && length(terms) == 1 && d == 2) || return nothing
-    G, i, j = terms[1]
-    a0, _, L, _ = _support_span(G, i, j, n, d)
-    L == 3 || return nothing
+function _detect_controlled_center(G, a0; tolerance=_CONTROLLED_DETECT_TOL)
     Gm = Matrix{ComplexF64}(G)
     scale = maximum(abs, Gm; init=0.0)
     scale > 0 || return nothing
+    threshold = tolerance * scale
     T = reshape(Gm, 2, 2, 2, 2, 2, 2)          # kron convention: (o3, o2, o1, i3, i2, i1)
     M = zeros(ComplexF64, 2, 2, 2, 2)
     for i1 in 1:2, i2 in 1:2, i3 in 1:2, o1 in 1:2, o2 in 1:2, o3 in 1:2
         v = T[o3, o2, o1, i3, i2, i1]
         if o1 == i1 && o3 == i3
-            # entries at the roundoff level of the stored pieces are exact zeros of the gate
-            M[o2, i2, o1, o3] = abs(v) > _CONTROLLED_DETECT_TOL * scale ? v : zero(v)
-        elseif abs(v) > _CONTROLLED_DETECT_TOL * scale
+            M[o2, i2, o1, o3] = v
+        elseif abs(v) > threshold
             return nothing
         end
     end
@@ -103,107 +99,104 @@ function _controlled_seeds(ψ, S, ct)
     for a in 1:2
         isempty(ids[a]) && continue
         C0[ids[a], ids[a]] = Diagonal(sqrt.(ct.sv[a]))
-        D0[ids[a], ids[a]] = last(_pos_qr(λl .* ct.L[a]))
+        D0[ids[a], ids[a]], _ = _phased_qr!(λl .* ct.L[a])
     end
     return C0 ./ norm(C0), D0 ./ norm(D0)
 end
 
-# Canonical form of the sector representation; `nothing` if the iteration does not converge.
-# Like `_right_orthonormalize`/`_left_factors`, a slowly converging iteration (small transfer
-# gap, e.g. near-crystal χ = 2 states) is accelerated by an Arnoldi step on the fixed-point
-# map of the seam factor; convergence is always decided by the same residual test.
+function _controlled_seam_proposal(action, carry, δ, factorize!, blocks, ids)
+    X = _accelerate(action, carry, δ)
+    proposed = zeros(eltype(carry), size(carry))
+    for a in blocks
+        proposed[ids[a], ids[a]] = first(factorize!(X[ids[a], ids[a]]))
+    end
+    scale = norm(proposed)
+    return isfinite(scale) && scale > 0 ? proposed ./ scale : carry
+end
+
+# Each sweep traverses the dense center and then the block-diagonal control.
+# Return nothing on nonconvergence so the caller can retry the generic MPO path.
 function _controlled_canonical(ψ, S, ct; orth_tol=nothing, maxiter=_CONTROLLED_MAXITER[])
+    maxiter >= 1 || return nothing
     AT, D, ids = ct.AT, ct.D, ct.ids
-    C0, D0 = _controlled_seeds(ψ, S, ct)
+    Cseed, Dseed = _controlled_seeds(ψ, S, ct)
     AT2 = reshape(AT, 2D, D)
     ATr = reshape(AT, D, 2D)
     ATs = (AT[:, 1, :], AT[:, 2, :])
     blocks = [a for a in 1:2 if !isempty(ids[a])]
-    # right: through the center (dense LQ), then the control (block LQ)
-    CT = RT = RC = nothing
-    logc = 0.0
-    done, best, since = false, Inf, 0
-    δ, δprev = Inf, Inf
-    iter = 0
-    while !done
-        (iter += 1) > maxiter && return nothing
-        if iter > _ACCEL_AFTER && δ > _ACCEL_MIN && δ > _ACCEL_RATIO * δprev
-            Rs = (RT[:, 1, :], RT[:, 2, :])
-            Qs = [RC[ids[a], a, :] for a in 1:2]
-            map_right(X) = begin
-                Y = ATs[1] * X * Rs[1]' .+ ATs[2] * X * Rs[2]'
-                Z = zeros(eltype(Y), D, D)
-                for a in blocks
-                    Z[ids[a], ids[a]] = Y[ids[a], :] * Qs[a]'
-                end
-                Z
-            end
-            X = _accelerate(map_right, C0, δ)
-            C = zeros(eltype(C0), D, D)
-            for a in blocks
-                C[ids[a], ids[a]] = first(_pos_lq(X[ids[a], ids[a]]))
-            end
-            nC = norm(C)
-            (isfinite(nC) && nC > 0) && (C0 = C ./ nC)
-        end
-        Lt, Q = _pos_lq(reshape(AT2 * C0, D, 2D))
+
+    Lc = zeros(ComplexF64, D, D)
+    function sweep_right!(C)
+        Lt, middle = _phased_lq!(reshape(AT2 * C, D, 2D))
         nt = _checked_norm(Lt)
         CT = Lt ./ nt
-        RT = reshape(Q, D, 2, D)
-        Lc = zeros(ComplexF64, D, D)
-        RC = zeros(ComplexF64, D, 2, D)
-        for a in blocks
-            f, q = _pos_lq(CT[ids[a], :])
-            Lc[ids[a], ids[a]] = f
-            RC[ids[a], a, :] = q
+        sectors = map(blocks) do a
+            L, factor = _phased_lq!(CT[ids[a], :])
+            Lc[ids[a], ids[a]] = L
+            return factor
         end
         nc = _checked_norm(Lc)
-        Cn = Lc ./ nc
-        logc = log(nt) + log(nc)
-        δprev, δ = δ, norm(Cn - C0)
-        done, best, since = _orth_progress(δ, best, since, orth_tol)
-        C0 = Cn
+        return Lc ./ nc, (; CT, middle, sectors, logc=log(nt) + log(nc))
     end
-    # left: through the center (dense QR), then the control (block QR)
-    DT = nothing
-    Qt = nothing
-    Qc = Vector{Matrix{ComplexF64}}(undef, 2)
-    done, best, since = false, Inf, 0
-    δ, δprev = Inf, Inf
-    iter = 0
-    while !done
-        (iter += 1) > maxiter && return nothing
-        if iter > _ACCEL_AFTER && δ > _ACCEL_MIN && δ > _ACCEL_RATIO * δprev
-            Qts = (Qt[1:D, :], Qt[D+1:2D, :])
-            map_left(X) = begin
-                Y = Qts[1]' * X * ATs[1] .+ Qts[2]' * X * ATs[2]
-                Z = zeros(eltype(Y), D, D)
-                for a in blocks
-                    Z[ids[a], ids[a]] = Qc[a]' * Y[:, ids[a]]
-                end
-                Z
+
+    function propose_right(C, factors, δ)
+        RT = reshape(_lq_isometry(factors.middle), D, 2, D)
+        Rs = (RT[:, 1, :], RT[:, 2, :])
+        Qs = map(_lq_isometry, factors.sectors)
+        function action(X)
+            Y = ATs[1] * X * Rs[1]' .+ ATs[2] * X * Rs[2]'
+            Z = zeros(eltype(Y), D, D)
+            for (a, Q) in zip(blocks, Qs)
+                Z[ids[a], ids[a]] = Y[ids[a], :] * Q'
             end
-            X = _accelerate(map_left, D0, δ)
-            Dn = zeros(eltype(D0), D, D)
-            for a in blocks
-                Dn[ids[a], ids[a]] = last(_pos_qr(X[ids[a], ids[a]]))
-            end
-            nD = norm(Dn)
-            (isfinite(nD) && nD > 0) && (D0 = Dn ./ nD)
+            return Z
         end
-        Qt, Rt = _pos_qr(reshape(D0 * ATr, 2D, D))
+        return _controlled_seam_proposal(action, C, δ, _phased_lq!, blocks, ids)
+    end
+
+    right = _converge_mpo_sweeps(sweep_right!, propose_right, Cseed, orth_tol, maxiter)
+    right.converged || return nothing
+    C0 = right.carry
+    CT, right_center, right_sectors, logc = right.factors
+
+    Rc = zeros(ComplexF64, D, D)
+    function sweep_left!(D0)
+        Rt, middle = _phased_qr!(reshape(D0 * ATr, 2D, D))
         DT = Rt ./ _checked_norm(Rt)
-        Rc = zeros(ComplexF64, D, D)
-        for a in blocks
-            Qc[a], Rc[ids[a], ids[a]] = _pos_qr(DT[:, ids[a]])
+        sectors = map(blocks) do a
+            R, factor = _phased_qr!(DT[:, ids[a]])
+            Rc[ids[a], ids[a]] = R
+            return factor
         end
-        Dn = Rc ./ _checked_norm(Rc)
-        δprev, δ = δ, norm(Dn - D0)
-        done, best, since = _orth_progress(δ, best, since, orth_tol)
-        D0 = Dn
+        return Rc ./ _checked_norm(Rc), (; DT, middle, sectors)
     end
+
+    function propose_left(D0, factors, δ)
+        Qt = _qr_isometry(factors.middle)
+        Qts = (Qt[1:D, :], Qt[D+1:2D, :])
+        Qc = map(_qr_isometry, factors.sectors)
+        function action(X)
+            Y = Qts[1]' * X * ATs[1] .+ Qts[2]' * X * ATs[2]
+            Z = zeros(eltype(Y), D, D)
+            for (a, Q) in zip(blocks, Qc)
+                Z[ids[a], ids[a]] = Q' * Y[:, ids[a]]
+            end
+            return Z
+        end
+        return _controlled_seam_proposal(action, D0, δ, _phased_qr!, blocks, ids)
+    end
+
+    left = _converge_mpo_sweeps(sweep_left!, propose_left, Dseed, orth_tol, maxiter)
+    left.converged || return nothing
+    D0 = left.carry
+    DT = left.factors.DT
     FC = svd(D0 * CT)        # bond control → center
     FT = svd(DT * C0)        # bond center → control
+    RT = reshape(_lq_isometry(right_center), D, 2, D)
+    RC = zeros(ComplexF64, D, 2, D)
+    for (a, factor) in zip(blocks, right_sectors)
+        RC[ids[a], a, :] = _lq_isometry(factor)
+    end
     Bc = reshape(reshape(FT.Vt * reshape(RC, D, 2D), 2D, D) * FC.V, D, 2, D)
     Bt = reshape(reshape(FC.Vt * reshape(RT, D, 2D), 2D, D) * FT.V, D, 2, D)
     tensors = Vector{Array{ComplexF64,3}}(undef, 2)
@@ -215,7 +208,8 @@ end
 
 # Structured W·ψ followed by the shared truncation; `nothing` means "use the generic path".
 # ψ is not modified.
-function _apply_controlled(ψ, S; maxdim, cutoff, truncerr, renormalize, recanonicalize, orth_tol)
+function _apply_controlled(ψ, S; maxdim, cutoff, truncerr, renormalize, recanonicalize, orth_tol,
+                           min_log_norm)
     result = try
         ct = _controlled_tensors(ψ, S)
         isnothing(ct) ? nothing : _controlled_canonical(ψ, S, ct; orth_tol)
@@ -228,6 +222,9 @@ function _apply_controlled(ψ, S; maxdim, cutoff, truncerr, renormalize, recanon
     end
     isnothing(result) && return nothing
     tensors, spectra, lognorm = result
+    # The structural tolerance is absolute relative to the operator. A weak
+    # output can amplify discarded off-block roundoff upon normalization.
+    lognorm >= min_log_norm || return nothing
     trial = iMPS(tensors, spectra, 2)
     stats, sliced = _truncate_canonical!(trial; maxdim, cutoff, truncerr, renormalize,
                                          recanonicalize, orth_tol)

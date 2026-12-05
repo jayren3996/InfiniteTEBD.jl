@@ -59,6 +59,21 @@ using TensorKit: U1Irrep, Z2Irrep, Vect, dim, blocks, id, sectors, domain,
     end
 end
 
+@testset "auto bonds keep the closed path and distribute residual dimensions deterministically" begin
+    ψ = rand_iMPS(:U1, [-3, -1, 2, 4]; χ=1, n=4)
+    bonds = [domain(A)[1] for A in ψ.Γ]
+    @test [only(sectors(V)) for V in bonds] == U1Irrep.([2, -1, 1, 0])
+    @test all(norm(A) > 0 for A in ψ.Γ)
+
+    ψ = rand_iMPS(:U1, [-1, 0, 1]; χ=9, n=2)
+    @test domain(ψ.Γ[1])[1] == graded_space(:U1, -3=>1, -2=>1, -1=>2, 0=>2, 1=>1, 2=>1, 3=>1)
+    @test domain(ψ.Γ[2])[1] == graded_space(:U1, -2=>2, -1=>2, 0=>2, 1=>2, 2=>1)
+
+    ψ = rand_iMPS(:Z2, [0, 1]; χ=3, n=3)
+    @test all(domain(A)[1] == graded_space(:Z2, 0=>2, 1=>1) for A in ψ.Γ)
+    @test_throws ArgumentError rand_iMPS(:U1, [-1, 1]; χ=4, n=2, flux=2)
+end
+
 @testset "gates actually change the fixed docstring state" begin
     # The zero state was a fixed point of every gate; the repaired state must
     # respond to evolution.

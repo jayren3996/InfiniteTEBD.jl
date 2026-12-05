@@ -12,8 +12,9 @@ Parameters:
   Source `iMPS`. Read-only; not mutated. The boundary contract below assumes
   `ψ` is in the package's Schmidt-canonical form (see [`canonical!`](@ref)).
 - `sites`
-  Collection of `ITensors.Index` objects of length at least `L`, one per
-  physical site in the unrolled chain.
+  Collection of `ITensors.Index` objects without quantum numbers, of length
+  at least `L`, one per physical site in the unrolled chain. For `siteinds`,
+  use `conserve_qns=false`.
 
 Keyword arguments:
 - `L=length(sites)`

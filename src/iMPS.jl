@@ -97,13 +97,6 @@ end
 # error, surfaced loudly at the contraction site rather than silently here.
 _validate_iMPS_bonds(Γ, λ, n) = nothing
 
-# Internal accessor for "how many singular values does this bond carry?". Used
-# by adaptive-bond-dim logic in `_evolve_gate_sequence!`. Default delegates to
-# `length` (correct for the dense `Vector{<:Real}` backend); the TensorKit
-# extension specialises it for `DiagonalTensorMap` instead of pirating
-# `Base.length`.
-_bond_dim(λ) = length(λ)
-
 """
     DenseIMPS{T,S}
 
@@ -112,6 +105,28 @@ type (typically `ComplexF64`); `S` is the Schmidt-value element type
 (typically `Float64`).
 """
 const DenseIMPS{T<:Number,S<:Real} = iMPS{Array{T,3}, Vector{S}}
+
+# Stage operations that replace tensor and spectrum entries. A caller that
+# writes into an existing tensor must copy that tensor before the write.
+_stage_imps(ψ::iMPS) = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+
+function _commit_imps!(dst::iMPS, src::iMPS)
+    dst.Γ .= src.Γ
+    dst.λ .= src.λ
+    return dst
+end
+
+# Keep both states independently writable, for example across a line search.
+function _copy_imps_state!(dst::iMPS, src::iMPS)
+    dst.n == src.n ||
+        throw(DimensionMismatch("cannot copy iMPS states with different unit-cell lengths"))
+    for (destination, source) in ((dst.Γ, src.Γ), (dst.λ, src.λ))
+        resize!(destination, length(source))
+        map!(copy, destination, source)
+    end
+    return dst
+end
+
 #---------------------------------------------------------------------------------------------------
 """
     iMPS(T, Γs; renormalize=true)
@@ -416,6 +431,8 @@ Notes:
   split with the same seam and left-to-right order of SVD cuts.
   The streaming degeneracy diagnostic uses the transfer spectrum on
   small virtual bonds and a diagonal-sector heuristic on larger bonds.
+- If filtering full-support transfer metrics would cause premature rank loss,
+  dense cells are rebalanced with periodic QR/LQ before applying the cutoff.
 - The bare Vidal tensors can be recovered afterwards with `ψ[i]`.
 
 Example:
@@ -442,7 +459,13 @@ function canonical!(
     else
         schmidt_canonical
     end
-    tensors, spectra = split(ψ.Γ, ψ.λ[end];
+    function split_cell(tensors, spectra; options...)
+        if ψ isa DenseIMPS
+            return _split_canonical_cell(split, tensors, spectra; options...)
+        end
+        return split(tensors, spectra[end]; options...)
+    end
+    tensors, spectra = split_cell(ψ.Γ, ψ.λ;
         maxdim, cutoff, renormalize, noninjective, symmetry_break, tol, maxiter)
     # Truncation can break the canonical gauge. Run the same split on the
     # truncated state so that the second pass keeps its seam and order.
@@ -451,7 +474,7 @@ function canonical!(
         # already been assigned to the iMPS.
         tensors = convert(typeof(ψ.Γ), tensors)
         spectra = convert(typeof(ψ.λ), spectra)
-        tensors, spectra = split(tensors, spectra[end];
+        tensors, spectra = split_cell(tensors, spectra;
             maxdim, cutoff, renormalize,
             noninjective=noninjective === :error ? :error : :ignore,
             symmetry_break=:none, tol, maxiter)

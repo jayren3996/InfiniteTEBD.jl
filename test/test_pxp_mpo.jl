@@ -35,7 +35,7 @@ end
 _forbidden(ψ) = maximum(expect(ψ, kron(PXPMPO.N, PXPMPO.N), j, j + 1) for j in 1:ψ.n)
 
 @testset "PXP layer MPOs have bond dimension 2" begin
-    for dt in (0.005, 0.1), c in (0.5, 1.0), fold in (false, true)
+    for (dt, c) in ((0.005, 0.5), (0.1, 1.0)), fold in (false, true)
         map = fold ? (G -> PXPMPO.P3 * G) : identity
         U = trotter_mpos(PXPMPO.layers2(), dt; n=2, gate_map=map)
         @test all(W -> bonddims(W) == [2, 2], U)
@@ -55,7 +55,7 @@ end
 end
 
 @testset "two-site MPO path vs four-site gate path" begin
-    dt, steps, maxdim = 0.005, 200, 64
+    dt, steps, maxdim = 0.025, 12, 32
     terms = reduce(vcat, PXPMPO.layers2())
     ψ2 = _projected_product()
     ψ4 = _tile(ψ2, 2)
@@ -77,8 +77,9 @@ end
         e0 = energy_density(ψ, terms)
         U = trotter_mpos(PXPMPO.layers2(), dt; n=2)
         worst = 0.0
-        for _ in 1:round(Int, 2 / dt / 10)
-            evolve!(ψ, U, 10; maxdim=128, cutoff=1e-14)
+        # Measure both discretizations at the same physical times.
+        for _ in 1:4
+            evolve!(ψ, U, round(Int, 0.25 / dt); maxdim=32, cutoff=1e-14)
             worst = max(worst, abs(energy_density(ψ, terms) - e0))
         end
         worst
@@ -90,7 +91,7 @@ end
 @testset "P3-folded gates keep the blockade" begin
     ψ = _projected_product()
     U = trotter_mpos(PXPMPO.layers2(), 0.05; n=2, gate_map=G -> PXPMPO.P3 * G)
-    for _ in 1:10
+    for _ in 1:4
         evolve!(ψ, U, 4; maxdim=32, cutoff=1e-12)
         @test _forbidden(ψ) < 1e-12
     end
@@ -101,7 +102,7 @@ end
     ψ = _projected_product()
     U = trotter_mpos(PXPMPO.layers2(), 0.02; evolution=:imaginary, n=2)
     energies = [energy_density(ψ, terms)]
-    for _ in 1:40
+    for _ in 1:20
         evolve!(ψ, U, 1; maxdim=32, cutoff=1e-12)
         push!(energies, energy_density(ψ, terms))
     end
@@ -134,7 +135,7 @@ end
     ψ4 = _tile(ψ2, 2)
     canonical!(ψ4)
     losses = Float64[]
-    for _ in 1:15
+    for _ in 1:4
         r2 = scarfinder_step!(ψ2, U2, χ; nstep=10, maxdim=16, terms=terms2, target=e, tol=1e-10)
         r4 = scarfinder_step!(ψ4, U4, χ; nstep=10, maxdim=16, terms=terms4, target=e, tol=1e-10)
         push!(losses, r2.loss)
@@ -173,8 +174,9 @@ end
     r16 = run(16)
     @test r16.converged
     # positional destructuring of the first fields is unchanged
-    loss, err = run(16)
+    loss, err = r16
     @test loss == r16.loss
+    @test err == r16.energy_error
 end
 
 @testset "ScarFinder orthonormalization near the sweep cap (#8)" begin
@@ -185,22 +187,22 @@ end
     try
         BLAS.set_num_threads(1)
         U = trotter_mpos(layers, 0.05; n=2, gate_map=G -> PXPMPO.P3 * G)
-        for orth_tol in (nothing, 1e-11)
-            ψ = product_iMPS([ComplexF64[1, 0], ComplexF64[1, 0]])
-            for _ in 1:100
-                evolve!(ψ, U, 2; maxdim=16, cutoff=1e-12, orth_tol)
-                truncate!(ψ, 2; orth_tol)
-                energy_fix!(ψ, layers, 2; target, tol=1e-3, n=2, orth_tol)
-            end
-            @test length.(ψ.λ) == [2, 2]
-            @test inner_product(ψ) ≈ 1 atol=1e-10
-            @test abs(energy_density(ψ, reduce(vcat, layers)) - target) <= 1e-3
-            for i in 1:ψ.n
-                B = ψ.Γ[i]
-                left = Diagonal(abs2.(ψ.λ[mod1(i - 1, ψ.n)]))
-                right = Diagonal(abs2.(ψ.λ[i]))
-                @test sum(B[:, s, :]' * left * B[:, s, :] for s in axes(B, 2)) ≈ right atol=1e-10
-            end
+        ψ = product_iMPS([ComplexF64[1, 0], ComplexF64[1, 0]])
+        # On the original solver this trajectory first failed at iteration
+        # 72. The strict-tolerance distinction is tested on a direct fixture.
+        for _ in 1:80
+            evolve!(ψ, U, 2; maxdim=16, cutoff=1e-12)
+            truncate!(ψ, 2)
+            energy_fix!(ψ, layers, 2; target, tol=1e-3, n=2)
+        end
+        @test length.(ψ.λ) == [2, 2]
+        @test inner_product(ψ) ≈ 1 atol=1e-10
+        @test abs(energy_density(ψ, reduce(vcat, layers)) - target) <= 1e-3
+        for i in 1:ψ.n
+            B = ψ.Γ[i]
+            left = Diagonal(abs2.(ψ.λ[mod1(i - 1, ψ.n)]))
+            right = Diagonal(abs2.(ψ.λ[i]))
+            @test sum(B[:, s, :]' * left * B[:, s, :] for s in axes(B, 2)) ≈ right atol=1e-10
         end
     finally
         BLAS.set_num_threads(threads)

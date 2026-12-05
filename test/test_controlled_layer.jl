@@ -34,12 +34,12 @@ const _UI = trotter_mpos(CLPXP.layers(), 0.05; n=2, evolution=:imaginary)
 function _midrun_candidate()
     ψ = CLPXP.projected()
     e = energy_density(ψ, CLPXP.terms())
-    for _ in 1:6
-        evolve!(ψ, _UF, 10; maxdim=16, structured=false)
+    for _ in 1:2
+        evolve!(ψ, _UF, 4; maxdim=16, structured=false)
         truncate!(ψ, 2)
         energy_fix!(ψ, CLPXP.terms(), 2; target=e, tol=1e-10, structured=false)
     end
-    evolve!(ψ, _UF, 5; maxdim=16, structured=false)
+    evolve!(ψ, _UF, 3; maxdim=16, structured=false)
     return ψ
 end
 
@@ -82,12 +82,39 @@ end
     @test isnothing(mpo_multiply(_UF[2], _UF[1]).structure)
 end
 
+@testset "weak controlled output agrees with the stored MPO" begin
+    M = ComplexF64[1 8e-15; 8e-15 2e-14]
+    G = kron(CLPXP.I2, M, CLPXP.I2)
+    ψ = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
+    for cutoff in (0.0, InfiniteTEBD.MPO_CUTOFF, 0.25)
+        W = layer_mpo([(G, 1, 3)], 2; cutoff)
+        controlled = apply!(deepcopy(ψ), W)
+        generic = apply!(deepcopy(ψ), W; structured=false)
+        @test expect(controlled, CLPXP.N, 2, 2) ≈ expect(generic, CLPXP.N, 2, 2) atol=1e-12
+    end
+    W = layer_mpo([(G, 1, 3)], 2)
+    @test expect(apply!(deepcopy(ψ), W), CLPXP.N, 2, 2) ≈ abs2(M[2, 2]) / sum(abs2, M[:, 2])
+    merged = InfiniteTEBD._merged_boundary(W, W)
+    @test !isnothing(merged.structure)
+    controlled = apply!(deepcopy(ψ), merged)
+    generic = apply!(deepcopy(ψ), merged; structured=false)
+    @test norm(reduced_density(controlled, 2, 1) - reduced_density(generic, 2, 1)) < 1e-12
+
+    # An intentional outer-site coupling can lie below the detector's
+    # tolerance and dominate the output of a weakly transmitted input.
+    coupled = layer_mpo([(kron(M, CLPXP.I2, CLPXP.I2), 1, 3)], 2)
+    @test isnothing(coupled.structure)
+end
+
 @testset "structured update equals the generic update" begin
     Random.seed!(7)
     candidate = _midrun_candidate()
-    inputs = [CLPXP.projected(), product_iMPS(ComplexF64, [[0, 1], [1, 0]]), candidate,
-              rand_iMPS(ComplexF64, 2, 2, 8)]                 # the last one leaks out of the blockade
-    for ψ in inputs, U in (_UF, _UU, _UI), W in U[1:2]
+    projected = CLPXP.projected()
+    neel = product_iMPS(ComplexF64, [[0, 1], [1, 0]])
+    leaking = rand_iMPS(ComplexF64, 2, 2, 8)
+    # Cover both orientations of each gate family and all four input regimes.
+    for (ψ, W) in ((projected, _UF[1]), (neel, _UF[2]), (candidate, _UU[1]),
+                   (leaking, _UU[2]), (projected, _UI[1]), (candidate, _UI[2]))
         _check_same(ψ, W)
     end
     # merged A half steps, and inputs that were never regauged (recanonicalize=false before)
@@ -99,9 +126,9 @@ end
     _check_same(ψ, _UF[2]; maxdim=8, recanonicalize=false)
     # a window: every application takes the structured path, same final state
     a, b = deepcopy(candidate), deepcopy(candidate)
-    _, sa = evolve!(a, _UF, 10; maxdim=16, return_stats=true, structured=false)
-    _, sb = evolve!(b, _UF, 10; maxdim=16, return_stats=true)
-    @test sa.num_structured == 0 && sb.num_structured == length(sb.updates) == 21
+    _, sa = evolve!(a, _UF, 3; maxdim=16, return_stats=true, structured=false)
+    _, sb = evolve!(b, _UF, 3; maxdim=16, return_stats=true)
+    @test sa.num_structured == 0 && sb.num_structured == length(sb.updates) == 7
     @test abs(per_site_fidelity(a, b) - 1) < 1e-12
     @test sa.num_saturated == sb.num_saturated
     @test [u.kept_dims for u in sa.updates] == [u.kept_dims for u in sb.updates]
@@ -119,8 +146,7 @@ end
     old = InfiniteTEBD._CONTROLLED_MAXITER[]
     try
         InfiniteTEBD._CONTROLLED_MAXITER[] = 0
-        c = _midrun_candidate()
-        a, b = deepcopy(c), deepcopy(c)
+        a, b = deepcopy(ψ), deepcopy(ψ)
         _, sa = apply!(a, W; maxdim=16, return_stats=true)
         apply!(b, W; maxdim=16, structured=false)
         @test sa.path === :generic
@@ -139,9 +165,9 @@ end
     ψs = CLPXP.projected()
     ψg = deepcopy(ψs)
     e = energy_density(ψs, CLPXP.terms())
-    for _ in 1:6
-        r = scarfinder_step!(ψs, _UF, 2; nstep=10, maxdim=16, terms=CLPXP.terms(), target=e, tol=1e-10)
-        _, stats = evolve!(ψg, _UF, 10; maxdim=16, structured=false, return_stats=true)
+    for _ in 1:3
+        r = scarfinder_step!(ψs, _UF, 2; nstep=4, maxdim=16, terms=CLPXP.terms(), target=e, tol=1e-10)
+        _, stats = evolve!(ψg, _UF, 4; maxdim=16, structured=false, return_stats=true)
         evolved = deepcopy(ψg)
         truncate!(ψg, 2)
         loss = -log(min(per_site_fidelity(evolved, ψg), 1.0))

@@ -11,7 +11,6 @@ const TEST_GROUPS = Dict(
         "test_observables.jl",
         "test_reduced_density.jl",
         "test_normalized_overlap.jl",
-        "test_adaptive_bonddim.jl",
         "test_gate_api.jl",
         "test_krylov.jl",
         "test_scarfinder_api.jl",
@@ -57,6 +56,7 @@ const TEST_GROUPS = Dict(
     ],
     "bench" => [
         "test_bench_smoke.jl",
+        "test_qr_experiments.jl",
         "test_pxp_legacy_smoke.jl",
     ],
     "integration" => [

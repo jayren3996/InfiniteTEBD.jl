@@ -1,5 +1,7 @@
 using InfiniteTEBD, LinearAlgebra, Printf, Statistics
 
+include("ExperimentalQRTEBD.jl")
+
 BLAS.set_num_threads(1)
 
 function clock_setup(d)
@@ -26,7 +28,7 @@ function advance_clock(template, gates, h, Z; dt, cap, projection_tol=nothing, m
             if isnothing(projection_tol)
                 applygate!(ψ, G, i, j; maxdim=cap)
             else
-                info = InfiniteTEBD._applygate_qr_experiment!(ψ, G, i, j; maxdim=cap, projection_tol)
+                info = ExperimentalQRTEBD._applygate_qr_experiment!(ψ, G, i, j; maxdim=cap, projection_tol)
                 accepted += info.used_qr
                 unmet += !info.target_met
             end

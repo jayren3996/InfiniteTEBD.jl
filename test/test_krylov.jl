@@ -19,6 +19,29 @@ using .TestUtils: deterministic_tensor
     end
 end
 
+@testset "KRAUS_COMPLEX_RECTANGULAR_BILINEAR_ACTION" begin
+    KL = deterministic_tensor(2, 3, 4) .* (1 + 2im)
+    KU = deterministic_tensor(5, 3, 3) ./ (2 - im)
+    right = deterministic_tensor(4, 3) .* (1 - im)
+    left = deterministic_tensor(5, 2) .* (2 + im)
+
+    expected_r = sum(KL[:, s, :] * right * transpose(KU[:, s, :]) for s in axes(KL, 2))
+    expected_l = sum(transpose(KU[:, s, :]) * left * KL[:, s, :] for s in axes(KL, 2))
+    @test InfiniteTEBD.kraus(KL, KU, right) ≈ expected_r
+    @test InfiniteTEBD.kraus(KL, KU, left; dir=:l) ≈ expected_l
+    @test InfiniteTEBD.kraus_mat(KL, KU) * vec(right) ≈ vec(expected_r)
+    @test InfiniteTEBD.kraus_mat(KL, KU; dir=:l) * vec(left) ≈ vec(expected_l)
+end
+
+@testset "TRANSFER_MATRIX_WITH_WIDE_SCALARS" begin
+    amplitude = big"1e-400"
+    bra = reshape([amplitude * (1 + 2im), zero(Complex{BigFloat})], 1, 2, 1)
+    ket = reshape(Complex{BigFloat}[3 - im, 1], 1, 2, 1)
+    value = only(InfiniteTEBD.gtrm(bra, ket))
+    @test !iszero(value)
+    @test value ≈ dot(vec(bra), vec(ket))
+end
+
 @testset "STEADY_MAT_SYMMETRIZES_BEFORE_HERMITIAN" begin
     # A tensor that produces a nearly non-Hermitian fixed point due to numerical noise
     K = deterministic_tensor(3, 2, 3) .+ 0.01im .* deterministic_tensor(3, 2, 3)

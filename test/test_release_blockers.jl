@@ -119,6 +119,135 @@ end
         s = product_iMPS(ComplexF64, repeat([ComplexF64[0, 1], ComplexF64[δ, sqrt(1 - δ^2)]], n ÷ 2))
         @test abs(constraint_leakage(s, Blockade()) - exact) < 1e-13
     end
+    factored = layer_mpo([(I - kron(RBPXP.N, RBPXP.N), i, i+1) for i in 1:2], 2)
+    G = ComplexF64[2 1; 1 1]
+    gauged = iMPO([reshape(reshape(factored[1], :, 2) * G, 2, 2, 2, 2),
+                  reshape(G \ reshape(factored[2], 2, :), 2, 2, 2, 2)])
+    cell = [ComplexF64[0, 1], ComplexF64[δ, sqrt(1 - δ^2)]]
+    for n in (2, 12, 120)
+        s = product_iMPS(ComplexF64, repeat(cell, n ÷ 2))
+        for W in (iMPO(Blockade(), 1), factored, gauged)
+            @test constraint_leakage(s, W) ≈ exact atol=1e-9
+        end
+        update = apply!(deepcopy(s), iMPO(Blockade(), 1))
+        @test RBPXP.occ(update, 1) ≈ 1
+        @test RBPXP.occ(update, 2) ≈ 0 atol=1e-14
+    end
+    update = apply!(product_iMPS(ComplexF64, repeat(cell, 6)), gauged)
+    @test RBPXP.occ(update, 1) ≈ 1
+    @test RBPXP.occ(update, 2) ≈ 0 atol=1e-12
+
+    # An idle physical site that passes the MPO bond through makes the unit
+    # cell irreducible while leaving the other 12 sites' projector unchanged.
+    passthrough = zeros(ComplexF64, 2, 2, 2, 2)
+    for a in 1:2, s in 1:2
+        passthrough[a, s, s, a] = 1
+    end
+    padded = iMPO(vcat(repeat(factored.W, 6), [passthrough]))
+    s = product_iMPS(ComplexF64, vcat(repeat(cell, 6), [ComplexF64[1, 0]]))
+    @test constraint_leakage(s, padded) ≈ exact * 12 / 13 atol=1e-9
+
+    # The norm computed after factorization can have an O(eps()) residue
+    # for a signed transfer that is exactly nilpotent.
+    nilpotent = zeros(2, 2, 2, 2)
+    nilpotent[:, 1, 1, :] .= [1 -1; 1 -1]
+    W = iMPO([nilpotent])
+    s = product_iMPS(Float64, [[1, 0]])
+    @test constraint_leakage(s, W) == Inf
+    @test_throws MPOAnnihilationError apply!(s, W)
+    # The smallest seam is on the second site. A wide first bond should
+    # not keep this two-dimensional transfer out of the exact check.
+    A, B = zeros(5, 2, 2, 2), zeros(2, 2, 2, 5)
+    A[1:2, 1, 1, :] .= [1 0; 0 1]
+    B[:, 1, 1, 1:2] .= [1 -1; 1 -1]
+    s = product_iMPS(Float64, [[1, 0], [1, 0]])
+    W = iMPO([A, B])
+    @test InfiniteTEBD._nilpotent_mpo_transfer(InfiniteTEBD._contract_mpo(s, W).Γ) === true
+    @test constraint_leakage(s, W) == Inf
+    W[2][1, 1, 1, 1] += 2.0^-30
+    @test InfiniteTEBD._nilpotent_mpo_transfer(InfiniteTEBD._contract_mpo(s, W).Γ) === false
+    update = deepcopy(full)
+    @test_throws MPOAnnihilationError apply!(update, iMPO(Blockade(), 1))
+    @test update.Γ == full.Γ && update.λ == full.λ
+
+    # A genuine local coefficient can be smaller than the structure detector's
+    # tolerance. The source gate can distinguish it from a split residue.
+    weight = 2.0^-48
+    Gsmall = Diagonal(ComplexF64[1, 1, 1, 1, 1, 1, 1, weight])
+    Wsmall = layer_mpo([(Gsmall, 1, 3)], 2; cutoff=0.0)
+    @test isfinite(constraint_leakage(full, Wsmall))
+    @test RBPXP.occ(apply!(deepcopy(full), Wsmall; structured=false), 1) ≈ 1
+end
+
+@testset "MPO zero support across a larger seam" begin
+    u, v = [3, -4, 2, 0, 1], [2, 3, -3, 1, 12]
+    A = u * v'
+    @test iszero(A * A)
+    W = zeros(6, 2, 2, 6)
+    W[1, 1, 1, 1] = 1
+    W[2:6, 2, 2, 2:6] .= A
+    P = iMPO([W])
+    ψ = product_iMPS(Float64, [[0, 1]])
+    saved = deepcopy(ψ)
+    @test constraint_leakage(ψ, P) == Inf
+    @test_throws MPOAnnihilationError apply!(ψ, P)
+    @test ψ.Γ == saved.Γ && ψ.λ == saved.λ
+
+    # Perturb a factor, so the surviving transfer stays rank one.
+    perturbed = Float64.(v)
+    perturbed[1] += 2.0^-30
+    P[1][2:6, 2, 2, 2:6] .= u * perturbed'
+    @test isfinite(constraint_leakage(ψ, P))
+    @test apply!(ψ, P) === ψ
+end
+
+@testset "long normalized MPO output has resolved local support" begin
+    χ, n = 16, 50
+    Iχ = Matrix{ComplexF64}(I, χ, χ)
+    A = zeros(ComplexF64, χ, 3, χ)
+    A[:, 1, :] .= Iχ ./ sqrt(3)
+    A[:, 2, :] .= circshift(Iχ, (1, 0)) ./ sqrt(3)
+    A[:, 3, :] .= Diagonal(cis.(2π .* (0:χ-1) ./ χ)) ./ sqrt(3)
+    ψ = iMPS(fill(A, n), [fill(inv(sqrt(χ)), χ) for _ in 1:n], n)
+    W = RBPXP.site(Matrix{ComplexF64}(I, 3, 3))
+    @test InfiniteTEBD._nilpotent_mpo_transfer(ψ.Γ) === nothing
+    @test constraint_leakage(ψ, W) ≈ 0 atol=1e-10
+    @test apply!(ψ, W; maxdim=χ) === ψ
+
+    # The redundant zero block of this identity MPO should not make the
+    # certificate depend on repetition of the physical tensors.
+    cell = [A .* reshape(ComplexF64[1, cis(i/n), 1], 1, 3, 1) for i in 1:n]
+    ψ = iMPS(cell, [fill(inv(sqrt(χ)), χ) for _ in 1:n], n)
+    doubled = zeros(ComplexF64, 2, 3, 3, 2)
+    doubled[1, :, :, 1] .= W[1][1, :, :, 1]
+    embedded_identity = iMPO([doubled])
+    @test constraint_leakage(ψ, embedded_identity) ≈ 0 atol=1e-10
+    @test apply!(ψ, embedded_identity; maxdim=χ) === ψ
+end
+
+@testset "Local cancellation bound retains a resolved projection" begin
+    P = [1.0 -1; -1 1] ./ 2
+    W = iMPO([reshape(P, 1, 2, 2, 1)])
+    for δ in (2.0^-47, 2.0^-40)
+        state = [1.0, 1 + δ]
+        ψ = iMPS(Float64, [reshape(state, 1, 2, 1)]; renormalize=false)
+        if δ == 2.0^-47
+            @test constraint_leakage(ψ, W) == Inf
+        else
+            expected = -log(δ / (sqrt(2) * norm(state)))
+            @test constraint_leakage(ψ, W) ≈ expected atol=1e-12
+            @test apply!(ψ, W) === ψ
+        end
+    end
+end
+
+@testset "MPO unnormalized scale stays representable" begin
+    for scale in (1e-160, 1e160)
+        ψ = product_iMPS(ComplexF64, [[1, 0], [1, 0]])
+        apply!(ψ, RBPXP.site(scale .* RBPXP.X); renormalize=false)
+        @test all(A -> isfinite(norm(A)) && norm(A) > 0, ψ.Γ)
+        @test only(ψ.Γ[1][:, 2, :] ./ scale) * only(ψ.Γ[2][:, 2, :] ./ scale) ≈ 1
+    end
 end
 
 @testset "scarfinder_step!: retry safety" begin

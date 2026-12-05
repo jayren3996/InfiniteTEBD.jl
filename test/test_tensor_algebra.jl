@@ -36,6 +36,18 @@ using .TestUtils: deterministic_tensor
     @test zero_overlap.logabs == -Inf
     @test isnothing(zero_overlap.gradient)
     @test_throws DimensionMismatch mixed_logoverlap(bra, [ket; ket])
+
+    # The mixed eigenvalue is too small to represent across the full cell.
+    # Its phase still matters for the directional derivative.
+    n = 120
+    bra = fill(reshape(ComplexF64[1, 0], 1, 2, 1), n)
+    ket = fill(reshape(ComplexF64[-6e-4 + 8e-4im, 1], 1, 2, 1), n)
+    tangent = reshape(ComplexF64[0, 1], 1, 2, 1)
+    fit = mixed_logoverlap(bra, ket; derivatives=j -> (tangent, bra[j]))
+    @test fit.logabs ≈ n * log(1e-3) rtol=1e-14
+    @test fit.gap_ratio == 0
+    @test all(g -> isapprox(first(g), -600; rtol=1e-12), fit.gradient)
+    @test all(g -> isapprox(last(g), 1; rtol=1e-12), fit.gradient)
 end
 
 @testset "TENSOR_DIAGONAL_MULTIPLICATION" begin
@@ -50,6 +62,44 @@ end
     InfiniteTEBD.tensor_rmul!(right, [5.0, 7.0])
     @test right[:, :, 1] ≈ 5 .* Γ[:, :, 1]
     @test right[:, :, 2] ≈ 7 .* Γ[:, :, 2]
+end
+
+@testset "PHYSICAL_LEG_MULTIPLICATION" begin
+    A = deterministic_tensor(4, 3, 4)
+    O = reshape(ComplexF64.(1:12), 4, 3) .+ 2im
+    contract(O, A) = [sum(O[s,t] * A[l,t,r] for t in axes(A, 2))
+                      for l in axes(A, 1), s in axes(O, 1), r in axes(A, 3)]
+    reference = contract(O, A)
+    @test InfiniteTEBD.tensor_umul(O, A) ≈ reference
+    @test_throws DimensionMismatch InfiniteTEBD.tensor_umul(O, A[:, 1:2, :])
+
+    # An endpoint channel occupies a row range of a larger allocation.
+    storage = fill(ComplexF64(-1), 12, 4, 4)
+    dest = view(storage, 5:8, :, :)
+    @test InfiniteTEBD._physical_leg_mul!(dest, O, A) === dest
+    @test dest ≈ reference
+    @test all(==(-1), view(storage, [1:4; 9:12], :, :))
+
+    mixed = Float32.(real.(A))
+    @test InfiniteTEBD.tensor_umul(O, mixed) ≈ contract(O, mixed)
+    @test InfiniteTEBD._physical_leg_mul!(dest, O, mixed) ≈ contract(O, mixed)
+
+    for l in (1, 2)
+        skinny = A[1:l, :, :]
+        @test InfiniteTEBD.tensor_umul(O, skinny) ≈ contract(O, skinny)
+    end
+    wide = deterministic_tensor(16, 129, 1)
+    wide_operator = deterministic_tensor(130, 129)
+    @test InfiniteTEBD.tensor_umul(wide_operator, wide) ≈ contract(wide_operator, wide)
+
+    # Non-unit row stride exercises the fallback copy into the destination.
+    scattered = view(storage, 1:2:7, :, :)
+    @test InfiniteTEBD._physical_leg_mul!(scattered, O, A) ≈ reference
+
+    diagonal = Diagonal(ComplexF64[1, 2 + im, -im])
+    @test InfiniteTEBD._physical_leg_mul!(view(dest, :, 1:3, :), diagonal, A) ≈ contract(diagonal, A)
+    @test_throws DimensionMismatch InfiniteTEBD._physical_leg_mul!(view(dest, :, 1:3, :), diagonal, A[:, 1:1, :])
+    @test_throws DimensionMismatch InfiniteTEBD._physical_leg_mul!(view(dest, :, 1:3, :), O, A)
 end
 
 @testset "TENSOR_GROUPING_INVARIANTS" begin
@@ -248,6 +298,32 @@ end
     first_result = action(ρ)
     @test action(2ρ) ≈ 2reference
     @test first_result ≈ reference
+
+    X = Matrix(transpose(ρ))
+    for bra in (A, map(site -> real.(site), A))
+        expected = transpose(apply_chain_transfer(bra, B, ρ; dir=:l))
+        center_action = InfiniteTEBD._left_chain_transfer_action(bra, B)
+        retained = center_action(X)
+        @test center_action(2im * X) ≈ 2im * expected
+        @test retained ≈ expected
+    end
+
+    function strided_site(A)
+        l, d, r = size(A)
+        storage = similar(A, 2l, d, r)
+        site = @view storage[1:2:end, :, :]
+        site .= A
+        return site
+    end
+    sa, sb = strided_site.(A), strided_site.(B)
+    for dir in (:l, :r)
+        product = InfiniteTEBD.gtrm(A, B)
+        ref = reshape((dir === :l ? transpose(product) : product) * vec(ρ), size(ρ))
+        @test apply_chain_transfer(sa, sb, ρ; dir) ≈ ref
+        buffered, logscale = InfiniteTEBD._scaled_chain_transfer_action(sa, sb, ρ; dir)
+        @test buffered(ρ) ≈ ref / exp(logscale)
+        @test buffered(2im * ρ) ≈ 2im * ref / exp(logscale)
+    end
 end
 
 @testset "APPLY_TRANSFER_RECTANGULAR_BONDS_AND_FLOAT64" begin

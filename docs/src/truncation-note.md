@@ -2,9 +2,7 @@
 
 In one line: the gate-evolution controller picks the smallest bond dimension
 whose discarded weight falls below `truncerr`, then clamps the result to
-`[mindim, maxdim]`. The older entropy-rank heuristic is still available as an
-opt-in policy (`chi_policy=:adaptive`) through [`adaptive_bonddim`](@ref) and
-[`natural_bonddim`](@ref).
+`[mindim, maxdim]`.
 
 ## Gate-evolution semantics
 
@@ -16,12 +14,8 @@ opt-in policy (`chi_policy=:adaptive`) through [`adaptive_bonddim`](@ref) and
 - `svd_min` — absolute floor on retained singular values.
 - `return_stats` — return per-bond and per-gate diagnostics alongside the
   mutated state.
-- `chi_policy=:fixed` (default) — use the discarded-weight controller described
-  below.
-- `chi_policy=:adaptive` — ratchet the bond dimension with `adaptive_bonddim`,
-  parameterized by `q`, `alpha`, and the `svd_min`-derived cutoff.
 
-Given the post-gate singular values `s`, the `:fixed` controller proceeds as:
+Given the post-gate singular values `s`, the controller proceeds as follows.
 
 1. normalize `p = abs2.(s) / sum(abs2.(s))`,
 2. define `w_disc(χ) = sum(p[χ+1:end])`,
@@ -52,34 +46,19 @@ is too small for the requested accuracy, while a `max_discarded_weight`
 several orders of magnitude below `truncerr` means you can shrink `maxdim`
 without harm.
 
-## When to use `:adaptive`
-
-`chi_policy=:adaptive` remains useful when you want a ratchet on bond growth
-rather than a per-step optimum — for example, slow thermalization runs where
-the entanglement creeps up over many Trotter steps and you would rather have
-the bond dimension grow monotonically through `adaptive_bonddim` than be
-recomputed independently at every bond. It is also a reasonable choice when
-the Schmidt spectrum has a long, slow tail and the bond-local discarded
-weight underestimates the dimension actually needed downstream.
-
 ## `truncerr` versus `cutoff`
 
 Gate-evolution truncation and canonicalization use distinct thresholds, and
 this is the most common source of confusion. `truncerr` is the discarded
-weight target for the `:fixed` controller during `applygate!` and `evolve!`.
+weight target during `applygate!` and `evolve!`.
 The `cutoff` keyword used by `canonical!` and the ScarFinder projection
 helpers is an absolute floor on retained singular values during
 canonicalization and fixed-dimension compression. Setting one does not affect
 the other; both are typically active during a full evolution.
 
-## Why the old heuristic was replaced
+## Migrating older scripts
 
-The previous policy estimated `χ` from entropy rank, participation ratio,
-Rényi ranks, and a tail-amplification factor. That estimator inferred bond
-dimension from summary statistics rather than from the discarded weight that
-the truncation actually introduces, so the relationship between its inputs
-and the simulation error was indirect. The current `:fixed` controller is
-bond-local, operates on the post-gate singular values produced by each
-update, allows `χ` to grow or shrink in response to the spectrum, and
-reports saturation when the requested accuracy is not reachable under
-`maxdim`. The `:adaptive` policy remains available for the cases above.
+The Rényi-rank strategy (`chi_policy=:adaptive`) and its `q` and `alpha`
+evolution keywords were removed. Use `truncerr` with `mindim` and `maxdim`
+to choose the rank from the discarded weight. Existing calls with
+`chi_policy=:fixed` keep working.

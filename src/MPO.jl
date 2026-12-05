@@ -9,8 +9,8 @@ export apply!, trotter_mpos, truncate!, energy_fix!, constraint_leakage, MPOAnni
 
 Thrown when the QR/LQ iteration that restores the canonical form after an MPO
 application (or for a projected state) does not converge, typically for states
-with a very long correlation length. It signals a solver failure, not a
-property of the state.
+with a very long correlation length, or when the solver cannot resolve whether
+an MPO output at the roundoff scale is zero.
 """
 struct CanonicalFormError <: Exception
     msg::String
@@ -43,13 +43,16 @@ outer occupations. Examples are PXP gates `exp(-i dt (P X P + c n))`, with or
 without the blockade projector `P3` folded in, and their imaginary-time
 versions. [`layer_mpo`](@ref) detects this structure and stores it in the
 [`iMPO`](@ref); [`apply!`](@ref) then uses a sector-resolved update (see the
-"Layer MPOs" manual page). Internal; only `control`, `center` and `M` are read.
+"Layer MPOs" manual page). `source` is the original local block when the
+input gate was exactly diagonal in its controls.
 """
 struct ControlledCenter
     control::Int
     center::Int
     M::Array{ComplexF64,4}     # M[s_out, s_in, a, b]
+    source::Union{Nothing,Array{ComplexF64,4}}
 end
+ControlledCenter(control, center, M) = ControlledCenter(control, center, M, nothing)
 
 """
     iMPO{T}
@@ -157,7 +160,12 @@ function _term_support(i::Integer, j::Integer, n::Integer)
     return Int(i - shift), Int(j - shift)
 end
 
-function _support_span(G::AbstractMatrix, i::Integer, j::Integer, n::Integer, d)
+function _term_support(i::Integer, j::Integer, ::Nothing)
+    i <= j || throw(ArgumentError("without n, supports must satisfy i ≤ j (got ($i, $j))"))
+    return Int(i), Int(j)
+end
+
+function _support_span(G::AbstractMatrix, i::Integer, j::Integer, n, d)
     size(G, 1) == size(G, 2) || throw(ArgumentError("local operators must be square"))
     a, b = _term_support(i, j, n)
     L = b - a + 1
@@ -166,23 +174,34 @@ function _support_span(G::AbstractMatrix, i::Integer, j::Integer, n::Integer, d)
     dd^L == D || throw(ArgumentError(
         "operator of size $D cannot act on the $L sites $i:$j" *
         (isnothing(d) ? "" : " of local dimension $dd") *
-        ". Supports longer than the cell are written with i ≤ j, e.g. (2, 4) for three sites " *
-        "of a two-site cell"))
+        (isnothing(n) ? "" : ". Supports longer than the cell are written with i ≤ j, " *
+         "e.g. (2, 4) for three sites of a two-site cell")))
     return a, b, L, dd
 end
 
-# Uniform local dimension shared by every term in `terms`.
-function _uniform_local_dim(terms, n, d)
-    dd = d
+# Parse each term once and retain absolute support until a site is placed
+# into the periodic MPO cell.
+function _layer_supports(terms, n, d)
+    supports = UnitRange{Int}[]
+    sizehint!(supports, length(terms))
     for (G, i, j) in terms
-        _, _, _, dg = _support_span(G, i, j, n, dd)
-        isnothing(dd) && (dd = dg)
+        a, b, _, localdim = _support_span(G, i, j, n, d)
+        d = localdim
+        push!(supports, a:b)
     end
-    isnothing(dd) && throw(ArgumentError("cannot infer a local dimension from an empty layer"))
-    return dd
+    return supports, d
 end
 
-_dense(G::AbstractMatrix) = Matrix(G)
+function _crossing_conflict(supports, n)
+    crossing = zeros(Int, n)
+    for (g, support) in enumerate(supports), site in first(support):last(support)-1
+        bond = mod1(site, n)
+        previous = crossing[bond]
+        iszero(previous) || return (; bond, previous, gate=g)
+        crossing[bond] = g
+    end
+    return nothing
+end
 
 #---------------------------------------------------------------------------------------------------
 # Commutation check
@@ -191,7 +210,7 @@ _dense(G::AbstractMatrix) = Matrix(G)
 function _embed(G::AbstractMatrix, a, b, lo, hi, d)
     left = d^(a - lo)
     right = d^(hi - b)
-    M = _dense(G)
+    M = Matrix(G)
     left > 1 && (M = kron(Matrix{eltype(M)}(I, left, left), M))
     right > 1 && (M = kron(M, Matrix{eltype(M)}(I, right, right)))
     return M
@@ -223,33 +242,21 @@ function check_commuting(layer; n::Union{Nothing,Integer}=nothing, atol::Real=1e
                          d::Union{Nothing,Integer}=nothing)
     terms = collect(layer)
     isempty(terms) && return true
+    supports, dd = _layer_supports(terms, n, d)
+    return _check_commuting(terms, supports, n, dd, atol)
+end
+
+function _check_commuting(terms, supports, n, dd, atol=1e-12)
     period = isnothing(n) ? 0 : Int(n)
-    supports = map(terms) do (G, i, j)
-        if isnothing(n)
-            i <= j || throw(ArgumentError("without n, supports must satisfy i ≤ j (got ($i, $j))"))
-            L = j - i + 1
-            dd = isnothing(d) ? round(Int, size(G, 1)^(1 / L)) : d
-            dd^L == size(G, 1) || throw(ArgumentError("operator size does not match support ($i, $j)"))
-            (Int(i), Int(j), dd)
-        else
-            a, b, _, dd = _support_span(G, i, j, n, d)
-            (a, b, dd)
-        end
-    end
-    dd = supports[1][3]
-    all(s -> s[3] == dd, supports) || throw(ArgumentError("check_commuting requires a uniform local dimension"))
     for p in eachindex(terms), q in p:length(terms)
-        ap, bp, _ = supports[p]
-        aq, bq, _ = supports[q]
-        shifts = if period == 0
-            p == q ? Int[] : [0]
-        else
-            # translates of q by k·n that overlap p; skip p against itself
-            kmin = cld(ap - bq, period)
-            kmax = fld(bp - aq, period)
-            [k * period for k in kmin:kmax if !(p == q && k == 0)]
-        end
-        for s in shifts
+        ap, bp = first(supports[p]), last(supports[p])
+        aq, bq = first(supports[q]), last(supports[q])
+        # Only visit translates that can overlap p. With no period, visit
+        # the listed position once.
+        translates = period == 0 ? (0:0) : (cld(ap - bq, period):fld(bp - aq, period))
+        for k in translates
+            p == q && k == 0 && continue
+            s = k * period
             a2, b2 = aq + s, bq + s
             max(ap, a2) <= min(bp, b2) || continue
             lo, hi = min(ap, a2), max(bp, b2)
@@ -376,28 +383,22 @@ function layer_mpo(layer, n::Integer; cutoff::Real=MPO_CUTOFF, check::Bool=true,
     isfinite(cutoff) && cutoff >= 0 || throw(ArgumentError("cutoff must be finite and non-negative"))
     terms = collect(layer)
     isempty(terms) && throw(ArgumentError("layer_mpo needs at least one gate"))
-    dd = _uniform_local_dim(terms, n, d)
-    check && check_commuting(terms; n, d=dd)
+    supports, dd = _layer_supports(terms, n, d)
+    check && _check_commuting(terms, supports, n, dd)
+    conflict = _crossing_conflict(supports, n)
+    isnothing(conflict) || throw(ArgumentError(
+        "bond $(conflict.bond) of the cell is crossed by gate $(conflict.previous) and by " *
+        "gate $(conflict.gate) (or by two translates of one gate). layer_mpo supports at most " *
+        "one gate across each bond; split the layer, or use a larger cell n"))
 
     T = mapreduce(t -> eltype(t[1]), promote_type, terms)
     T = promote_type(T, Float64)
-    # Which gate crosses each cell bond (bond b sits right of site b).
-    crossing = zeros(Int, n)
     pieces = Vector{Vector{Array{T,4}}}(undef, length(terms))
     at_site = [Tuple{Int,Int}[] for _ in 1:n]
-    for (g, (G, i, j)) in enumerate(terms)
-        a, b, L, _ = _support_span(G, i, j, n, dd)
-        pieces[g] = [Array{T,4}(A) for A in _gate_mpo_pieces(G, dd, L, cutoff)]
-        for p in 1:L
-            c = mod1(a + p - 1, n)
-            push!(at_site[c], (g, p))
-            if p < L
-                crossing[c] == 0 || throw(ArgumentError(
-                    "bond $c of the cell is crossed by gate $(crossing[c]) and by gate $g " *
-                    "(or by two translates of one gate). layer_mpo supports at most one " *
-                    "gate across each bond; split the layer, or use a larger cell n"))
-                crossing[c] = g
-            end
+    for (g, support) in enumerate(supports)
+        pieces[g] = [Array{T,4}(A) for A in _gate_mpo_pieces(terms[g][1], dd, length(support), cutoff)]
+        for (p, site) in enumerate(support)
+            push!(at_site[mod1(site, n)], (g, p))
         end
     end
 
@@ -412,11 +413,17 @@ function layer_mpo(layer, n::Integer; cutoff::Real=MPO_CUTOFF, check::Bool=true,
         end
         W[c] = site
     end
-    # The structure is read from the stored pieces (not the input gate), so it describes the
-    # operator actually stored even when `cutoff` truncated the gate.
-    structure = structured && length(terms) == 1 ?
-        _detect_controlled_center([(_contract_pieces(pieces[1], dd), terms[1][2], terms[1][3])], n, dd) :
-        nothing
+    structure = nothing
+    if structured && n == dd == 2 && length(terms) == 1 && length(only(supports)) == 3
+        site = first(only(supports))
+        source = _detect_controlled_center(terms[1][1], site; tolerance=0.0)
+        if !isnothing(source)
+            # Read the structure from what was stored after the cutoff.
+            stored = _detect_controlled_center(_contract_pieces(pieces[1], dd), site)
+            isnothing(stored) ||
+                (structure = ControlledCenter(stored.control, stored.center, stored.M, source.M))
+        end
+    end
     return iMPO(W, n, structure)
 end
 
@@ -544,32 +551,55 @@ end
 # Phases making the diagonal of a triangular factor real and non-negative. A pivot at the
 # roundoff level gets phase 1, so null directions do not stop the iteration.
 function _pivot_phases(T::AbstractMatrix)
-    p = diag(T)
     tiny = 100 * eps(real(eltype(T))) * max(norm(T), floatmin(real(eltype(T))))
-    return [abs(x) > tiny ? x / abs(x) : one(x) for x in p]
+    return [begin
+        pivot = T[i, i]
+        magnitude = abs(pivot)
+        magnitude > tiny ? pivot / magnitude : one(pivot)
+    end for i in 1:min(size(T)...)]
 end
 
-# M = L Q with L lower triangular (non-negative diagonal) and Q row-orthonormal.
-function _pos_lq(M::AbstractMatrix)
-    F = lq(M)
-    L = Matrix(F.L)
+# A fixed-space sweep requires every pivot to be resolved. Normalize the
+# carry here so the scale is measured before changing phases.
+function _phase_triangular!(T, orient, fixed)
+    if fixed
+        ph, scale = _qr_phases(T)
+        T .*= orient(conj.(ph)) ./ scale
+        return ph, scale
+    end
+    ph = _pivot_phases(T)
+    T .*= conj.(orient(ph))
+    return ph, nothing
+end
+
+# Keep the Householder data separate from the triangular factor so a sweep
+# can defer materializing the thin isometry until it needs the tensor.
+function _phased_lq!(M::AbstractMatrix, fixed=false)
+    F = lq!(M)
+    # Base's dense factorization already copies out the triangular part.
+    L = F isa LinearAlgebra.LQ && F.factors isa Matrix ? F.L : Matrix(F.L)
+    ph, scale = _phase_triangular!(L, transpose, fixed)
+    return L, (F, ph), scale
+end
+
+function _lq_isometry((F, ph))
     Q = Matrix(F.Q)
-    ph = _pivot_phases(L)
-    L .*= transpose(conj.(ph))
     Q .*= ph
-    return L, Q
+    return Q
 end
 
-# M = Q R with R upper triangular (non-negative diagonal) and Q column-orthonormal.
-function _pos_qr(M::AbstractMatrix)
-    F = qr(M)
-    k = min(size(M)...)
-    Q = Matrix(F.Q)[:, 1:k]
-    R = Matrix(F.R)
-    ph = _pivot_phases(R)
-    R .*= conj.(ph)
+function _phased_qr!(M::AbstractMatrix, fixed=false)
+    F = qr!(M)
+    R = F isa Union{LinearAlgebra.QR,LinearAlgebra.QRCompactWY} && F.factors isa Matrix ?
+        F.R : Matrix(F.R)
+    ph, scale = _phase_triangular!(R, identity, fixed)
+    return R, (F, ph), scale
+end
+
+function _qr_isometry((F, ph))
+    Q = Matrix(F.Q)
     Q .*= transpose(ph)
-    return Q, R
+    return Q
 end
 
 const _NULL_RTOL = 1e-14
@@ -642,64 +672,71 @@ function _remove_null_directions(A; rtol=_NULL_RTOL, maxpasses=20)
     return A, logc
 end
 
-# The sweeps only need the triangular factors; the isometries are needed for the Arnoldi
-# map and for the converged output. Each sweep therefore keeps the Householder
-# factorizations (`lq!`/`qr!` on the freshly formed products) and the pivot phases, and the
-# isometries are formed on demand from exactly those factorizations, with the same phase
-# rule as `_pos_lq`/`_pos_qr`. This roughly halves the allocations of a canonicalization.
+# The sweeps retain the Householder factorizations of the local products. The
+# Arnoldi map and converged output materialize their isometries as needed.
+
+function _orthogonalization_products(tensors, seed)
+    T = promote_type(eltype(first(tensors)), eltype(seed))
+    return [Matrix{T}(undef, 0, 0) for _ in eachindex(tensors)]
+end
+
+function _orthogonalization_product!(scratch::Vector{Matrix{T}}, i, A, B) where {T}
+    T <: LinearAlgebra.BlasFloat && eltype(A) === T && eltype(B) === T || return A * B
+    M = scratch[i]
+    dims = (size(A, 1), size(B, 2))
+    if size(M) != dims
+        M = Matrix{T}(undef, dims)
+        scratch[i] = M
+    end
+    return mul!(M, A, B)
+end
 
 # Right-to-left sweep: A₁⋯Aₙ C = c C' B₁⋯Bₙ with right-isometric B and lower-triangular C'.
-# Returns the factorizations (for `_right_isometries`), C' and log c.
-function _lq_sweep(A, C)
-    packs = Vector{Any}(undef, length(A))
-    logc = 0.0
+# The factors in `packs` borrow the products until the next sweep.
+function _lq_sweep!(packs, scratch, A, C; fixed=false)
+    logc = fixed ? zero(real(eltype(C))) : 0.0
     for i in length(A):-1:1
         l, d, r = size(A[i])
-        F = lq!(reshape(reshape(A[i], l * d, r) * C, l, :))
-        L = Matrix(F.L)
-        ph = _pivot_phases(L)
-        L .*= transpose(conj.(ph))
-        nrm = _checked_norm(L)
-        C = L ./ nrm
-        logc += log(nrm)
-        packs[i] = (F, ph, l, d)
+        fixed && l > d*r && throw(ArgumentError(
+            "bond before site $i cannot be right-isometric at fixed dimension"))
+        M = _orthogonalization_product!(scratch, i, reshape(A[i], l * d, r), C)
+        C, factor, scale = _phased_lq!(reshape(M, l, :), fixed)
+        if isnothing(scale)
+            scale = _checked_norm(C)
+            C ./= scale
+        end
+        logc += log(scale)
+        packs[i] = (factor, l, d)
     end
-    return packs, C, logc
+    return C, logc
 end
 
 function _right_isometries(packs)
-    return map(packs) do (F, ph, l, d)
-        Q = Matrix(F.Q)
-        Q .*= ph
-        reshape(Q, l, d, :)
+    return map(packs) do (factor, l, d)
+        reshape(_lq_isometry(factor), l, d, :)
     end
 end
 
-# Left-to-right sweep: D B₁⋯Bₙ = A₁⋯Aₙ D' with left-isometric A. Returns the
-# factorizations (for `_left_isometries`) and the bond factors (D after each site).
-function _qr_sweep(B, D)
-    n = length(B)
-    packs = Vector{Any}(undef, n)
-    centers = Vector{Matrix{eltype(B[1])}}(undef, n)
-    for i in 1:n
+# Left-to-right sweep: D B₁⋯Bₙ = A₁⋯Aₙ D' with left-isometric A. Store each
+# bond factor in `centers` and its factorization in `packs` until the next sweep.
+function _qr_sweep!(packs, centers, scratch, B, D; fixed=false)
+    for i in eachindex(B)
         l, d, r = size(B[i])
+        fixed && r > l*d && throw(ArgumentError(
+            "bond after site $i cannot be left-isometric at fixed dimension"))
         m = size(D, 1)
-        F = qr!(reshape(D * reshape(B[i], l, :), m * d, r))
-        R = Matrix(F.R)
-        ph = _pivot_phases(R)
-        R .*= conj.(ph)
-        D = R ./ norm(R)
+        M = _orthogonalization_product!(scratch, i, D, reshape(B[i], l, :))
+        D, factor = _phased_qr!(reshape(M, m * d, r), fixed)
+        fixed || (D ./= norm(D))
         centers[i] = D
-        packs[i] = (F, ph, m, d, min(m * d, r))
+        packs[i] = (factor, m, d)
     end
-    return packs, centers
+    return D
 end
 
 function _left_isometries(packs)
-    return map(packs) do (F, ph, m, d, k)
-        Q = Matrix(F.Q)[:, 1:k]
-        Q .*= transpose(ph)
-        reshape(Q, m, d, :)
+    return map(packs) do (factor, m, d)
+        reshape(_qr_isometry(factor), m, d, :)
     end
 end
 
@@ -727,58 +764,59 @@ function _accelerate(map, X, δ)
     all(isfinite, Y) ? Y : X
 end
 
+function _converge_mpo_sweeps(sweep!, propose, seed, orth_tol, maxiter)
+    previous = seed
+    carry, factors = sweep!(previous)
+    δ, δprev = norm(carry - previous), Inf
+    done, best, since = _orth_progress(δ, Inf, 0, orth_tol)
+    for iteration in 1:maxiter-1
+        done && break
+        previous = if iteration >= _ACCEL_AFTER && δ > _ACCEL_MIN && δ > _ACCEL_RATIO * δprev
+            propose(carry, factors, δ)
+        else
+            carry
+        end
+        carry, factors = sweep!(previous)
+        δprev, δ = δ, norm(carry - previous)
+        done, best, since = _orth_progress(δ, best, since, orth_tol)
+    end
+    return (; previous, carry, factors, residual=δ, converged=done)
+end
+
+function _normalized_seam_proposal(action, carry, δ, factorize!)
+    proposed = first(factorize!(copy(_accelerate(action, carry, δ))))
+    return proposed ./= norm(proposed)
+end
+
 # Right-isometric B with A₁⋯Aₙ C = c C B₁⋯Bₙ, C the converged seam factor.
 function _right_orthonormalize(A; orth_tol=nothing, maxiter=_ORTH_MAXITER)
     χ = size(A[end], 3)
-    C = Matrix{eltype(A[1])}(I, χ, χ) ./ sqrt(χ)
-    # X ↦ Σ A X B† over the cell, whose fixed point is C (up to scale)
-    packs, Cn, logc = _lq_sweep(A, C)
-    δ = norm(Cn - C)
-    δprev = Inf
-    done, best, since = _orth_progress(δ, Inf, 0, orth_tol)
-    iter = 1
-    while !done && iter < maxiter
-        if iter >= _ACCEL_AFTER && δ > _ACCEL_MIN && δ > _ACCEL_RATIO * δprev
-            action = _chain_transfer_action(_right_isometries(packs), A; dir=:r)
-            C = first(_pos_lq(_accelerate(action, Cn, δ)))
-            C ./= norm(C)
-        else
-            C = Cn
-        end
-        δprev = δ
-        packs, Cn, logc = _lq_sweep(A, C)
-        δ = norm(Cn - C)
-        done, best, since = _orth_progress(δ, best, since, orth_tol)
-        iter += 1
+    seed = Matrix{eltype(A[1])}(I, χ, χ) ./ sqrt(χ)
+    packs = Vector{Any}(undef, length(A))
+    scratch = _orthogonalization_products(A, seed)
+    sweep!(C) = _lq_sweep!(packs, scratch, A, C)
+    function propose(C, _, δ)
+        action = _chain_transfer_action(_right_isometries(packs), A; dir=:r)
+        return _normalized_seam_proposal(action, C, δ, _phased_lq!)
     end
-    _check_orth_convergence(δ, orth_tol, maxiter, :right)
-    return _right_isometries(packs), Cn, logc
+    result = _converge_mpo_sweeps(sweep!, propose, seed, orth_tol, maxiter)
+    _check_orth_convergence(result.residual, orth_tol, maxiter, :right)
+    return _right_isometries(packs), result.carry, result.factors
 end
 
 # Bond factors of a right-isometric chain from left orthonormalization (D B⋯ = A⋯ D).
-function _left_factors(B, D0; orth_tol=nothing, maxiter=_ORTH_MAXITER)
-    D = D0
-    packs, centers = _qr_sweep(B, D)
-    δ = norm(centers[end] - D)
-    δprev = Inf
-    done, best, since = _orth_progress(δ, Inf, 0, orth_tol)
-    iter = 1
-    while !done && iter < maxiter
-        if iter >= _ACCEL_AFTER && δ > _ACCEL_MIN && δ > _ACCEL_RATIO * δprev
-            action = _left_chain_transfer_action(_left_isometries(packs), B)
-            D = last(_pos_qr(_accelerate(action, centers[end], δ)))
-            D ./= norm(D)
-        else
-            D = centers[end]
-        end
-        δprev = δ
-        packs, centers = _qr_sweep(B, D)
-        δ = norm(centers[end] - D)
-        done, best, since = _orth_progress(δ, best, since, orth_tol)
-        iter += 1
+function _left_factors(B, seed; orth_tol=nothing, maxiter=_ORTH_MAXITER)
+    packs = Vector{Any}(undef, length(B))
+    centers = Vector{Matrix{eltype(B[1])}}(undef, length(B))
+    scratch = _orthogonalization_products(B, seed)
+    sweep!(D) = (_qr_sweep!(packs, centers, scratch, B, D), nothing)
+    function propose(D, _, δ)
+        action = _left_chain_transfer_action(_left_isometries(packs), B)
+        return _normalized_seam_proposal(action, D, δ, _phased_qr!)
     end
-    _check_orth_convergence(δ, orth_tol, maxiter, :left)
-    centers[end] = D
+    result = _converge_mpo_sweeps(sweep!, propose, seed, orth_tol, maxiter)
+    _check_orth_convergence(result.residual, orth_tol, maxiter, :left)
+    centers[end] = result.previous
     return centers
 end
 
@@ -820,11 +858,28 @@ function _precise_canonical!(ψ::DenseIMPS; renormalize::Bool=true, reduce::Bool
                              orth_tol=nothing)
     T = eltype(ψ)
     tensors, spectra, lognorm = _mixed_canonical(ψ.Γ; reduce, orth_tol)
+    if !renormalize
+        R = real(float(T))
+        scale = exp(lognorm)
+        if isfinite(R(scale)) && scale >= floatmin(R)
+            tensors[1] .*= scale
+        else
+            # The cell scale can be outside the element type's range
+            # even when each site is representable.
+            scale = exp(lognorm / ψ.n)
+            isfinite(R(scale)) && R(scale) > 0 || throw(ArgumentError(
+                "canonical form: the unnormalized scale is not representable per site"))
+            for A in tensors
+                A .*= scale
+                !iszero(A) && all(isfinite, A) || throw(ArgumentError(
+                    "canonical form: the unnormalized tensor is not representable"))
+            end
+        end
+    end
     for i in 1:ψ.n
         ψ.Γ[i] = Array{T,3}(tensors[i])
         ψ.λ[i] = convert(typeof(ψ.λ[i]), spectra[i])
     end
-    renormalize || (ψ.Γ[1] .*= exp(lognorm))
     return lognorm
 end
 
@@ -854,13 +909,14 @@ function _truncate_canonical!(ψ::DenseIMPS; maxdim, cutoff, truncerr, renormali
     keep = Vector{Int}(undef, ψ.n)
     floor = max(cutoff, _NULL_FLOOR)
     for b in 1:ψ.n
+        eligible = max(1, count(>=(floor), ψ.λ[b]))
         c = _discarded_weight_choice(ψ.λ[b]; mindim=1, maxdim, truncerr, svd_min=floor)
         keep[b] = c.chi_keep
         # Requested dimension and saturation count only Schmidt values at or above the floor:
         # values the cutoff removes anyway do not make `maxdim` binding. (Their number depends
         # on how null directions were removed, so counting them would make the statistic
         # representation-dependent.)
-        chi_req = min(c.chi_req, max(1, count(>=(floor), ψ.λ[b])))
+        chi_req = min(c.chi_req, eligible)
         stats[b] = BondStat(b, chi_req, c.chi_keep, c.discarded_weight, chi_req > maxdim,
                             c.target_met, c.smallest_kept_sv, c.largest_discarded_sv)
     end
@@ -894,12 +950,14 @@ end
 function _truncated_state(ψ::DenseIMPS; maxdim, cutoff, truncerr, renormalize,
                           canonical_input::Bool=false, orth_tol=nothing)
     # Canonicalization and slicing replace the tensors and spectra before mutating them.
-    trial = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+    trial = _stage_imps(ψ)
     if canonical_input
-        stats, sliced = _truncate_canonical!(trial; maxdim, cutoff, truncerr, renormalize, orth_tol)
+        stats, sliced = _truncate_canonical!(trial; maxdim, cutoff, truncerr, renormalize,
+                                              orth_tol)
         return trial, stats, 0.0, sliced
     end
-    stats, lognorm, sliced = _canonical_truncate!(trial; maxdim, cutoff, truncerr, renormalize, orth_tol)
+    stats, lognorm, sliced = _canonical_truncate!(trial; maxdim, cutoff, truncerr, renormalize,
+                                                  orth_tol)
     return trial, stats, lognorm, sliced
 end
 
@@ -953,8 +1011,7 @@ function truncate!(ψ::iMPS, χ::Integer; cutoff::Real=SVDTOL, truncerr::Real=0.
     _validate_mpo_truncation(χ, cutoff, truncerr)
     _validate_orth_tol(orth_tol)
     trial, stats, _ = _truncated_state(ψ; maxdim=χ, cutoff, truncerr, renormalize, orth_tol)
-    ψ.Γ .= trial.Γ
-    ψ.λ .= trial.λ
+    _commit_imps!(ψ, trial)
     return return_stats ? (ψ, _truncation_summary(stats)) : ψ
 end
 
@@ -995,9 +1052,11 @@ with discarded weight at most `truncerr` when `truncerr > 0`, and none below
 
 Failure handling: the update is computed on new arrays and committed only on
 success, so if `apply!` throws, `ψ` is unchanged. An MPO that annihilates the
-state throws [`MPOAnnihilationError`](@ref): `W·ψ` is treated as zero when its
-norm per cell, relative to the input's, is at the roundoff level of the
-contraction (`≈ 10⁴ ε ∏ᵢ ‖Wᵢ‖`).
+state throws [`MPOAnnihilationError`](@ref). When the cell norm is small,
+the implementation checks for local cancellation at the roundoff level or
+an exactly zero transfer. A small cell norm alone can result from many
+finite suppressions along the chain. An unresolved output raises
+[`CanonicalFormError`](@ref).
 
 This is the procedure of Orús and Vidal (PRB 78, 155117, Sec. III): contract,
 orthonormalize, truncate all bonds at once. The orthonormalization is the
@@ -1046,6 +1105,12 @@ function apply!(ψ::iMPS, W::iMPO; maxdim::Integer=MAXDIM, cutoff::Real=SVDTOL,
 end
 
 # W·ψ as a new iMPS (fused bond index: state index fastest). `ψ` is not modified.
+function _contract_mpo_site(A, B)
+    @tensor C[a, l, o, b, r] := A[l, o, s, r] * B[a, s, b]
+    a, l, o, b, r = size(C)
+    return reshape(C, a * l, o, b * r)
+end
+
 function _contract_mpo(ψ::DenseIMPS, W::iMPO)
     T = eltype(ψ)
     Γ = Vector{Array{T,3}}(undef, ψ.n)
@@ -1053,63 +1118,183 @@ function _contract_mpo(ψ::DenseIMPS, W::iMPO)
     for i in 1:ψ.n
         B = ψ.Γ[i]
         A = W[i]
-        @tensor C[a, l, o, b, r] := A[l, o, s, r] * B[a, s, b]
-        s = size(C)
-        Γ[i] = Array{T,3}(reshape(C, s[1] * s[2], s[3], s[4] * s[5]))
+        Γ[i] = Array{T,3}(_contract_mpo_site(A, B))
         # Placeholder spectra with the fused bond layout (only their sizes are used).
         λ[i] = kron(ones(eltype(ψ.λ[i]), size(A, 4)), ψ.λ[i])
     end
     return iMPS(Γ, λ, ψ.n)
 end
 
-# W·ψ counts as annihilated when its norm per cell, relative to ψ's, is at the roundoff
-# level of the contraction, ~ε·∏ᵢ‖Wᵢ‖ (with a safety factor). A projector can leave
-# tensors of order one whose cell transfer matrix is nilpotent; the canonical form of such
-# a cell is built from roundoff, so the norm, not the tensors, has to decide.
 const _ANNIHILATION_MARGIN = 1e4
 
-function _annihilation_threshold(ψ, W::iMPO)
-    return log(_ANNIHILATION_MARGIN * eps(Float64)) +
-           sum(log(max(norm(W[i]), floatmin(Float64))) for i in 1:ψ.n)
+# Scale the local factors by powers of two. Skip this certificate if a
+# four-factor product can underflow even after scaling.
+function _scale_zero_certificate(A)
+    m = float(maximum(abs, A))
+    isfinite(m) || return nothing
+    iszero(m) && return A
+    scale = ldexp(one(m), exponent(m))
+    floor = sqrt(sqrt(floatmin(typeof(m))))
+    all(v -> iszero(v) || abs(v) / scale >= floor, A) || return nothing
+    return A ./ scale
 end
 
-# `lognorm`: log norm per cell of W·ψ (unnormalized input scale). True if annihilated.
-#
-# The bound ε·∏‖Wᵢ‖ grows with the cell length (for the identity, (√d)ⁿ), so it only
-# screens. A positive screen is confirmed against the roundoff scale of the contraction
-# itself: the norm per cell of |W|·|ψ|, the same contraction with entrywise absolute
-# values (no cancellation). W·ψ is annihilated only if its norm is below ~ε times that.
-# For operators without cancellation (identity, 0/1 projectors) the two norms agree and a
-# small finite weight is never mistaken for zero, for any cell length.
-function _annihilated(lognorm, ψ, W::iMPO)
-    threshold = _annihilation_threshold(ψ, W)
-    # Sufficient bound without an eigensolve: ½ log ρ(E_self) ≤ Σᵢ log‖Bᵢ‖_F (each site's
-    # Kraus map has norm ≤ ‖Bᵢ‖², and the spectral radius is submultiplicative). If the
-    # norm of W·ψ relative to this upper bound already clears the screen, so does the
-    # relative norm itself, for any gauge.
-    lognorm - sum(log(norm(A)) for A in ψ.Γ) >= threshold && return false
-    lognorm - log(inner_product(ψ)) / 2 < threshold || return false
-    return lognorm < log(_ANNIHILATION_MARGIN * eps(Float64)) + _log_abs_contraction(ψ, W)
+function _controlled_zero_block(A, B, C, M)
+    return all(Iterators.product(1:2, 1:2, 1:2)) do (a, b, s)
+        left = view(A, :, a, :)
+        right = view(C, :, b, :)
+        iszero(left) || iszero(right) || iszero(
+            left * (M[s, 1, a, b] .* view(B, :, 1, :) .+
+                    M[s, 2, a, b] .* view(B, :, 2, :)) * right)
+    end
 end
 
-# log norm per cell of the contraction of |W| with |ψ| (entrywise absolute values).
-function _log_abs_contraction(ψ::DenseIMPS, W::iMPO)
-    maps = map(1:ψ.n) do i
-        A = abs.(W[i])
-        B = abs.(ψ.Γ[i])
-        @tensor C[a, l, o, b, r] := A[l, o, s, r] * B[a, s, b]
-        sz = size(C)
-        C3 = reshape(C, sz[1] * sz[2], sz[3], sz[4] * sz[5])
-        blocks = [Matrix(view(C3, :, o, :)) for o in 1:sz[3]]
-        v -> begin
-            k = size(blocks[1], 1)
-            L = reshape(v, k, k)
-            vec(sum(Bo' * L * Bo for Bo in blocks))
+# Test both the original gate and the reconstructed controlled blocks. Drop
+# split roundoff only in this certificate, which also checks the source gate.
+function _controlled_annihilation(ψ, W)
+    S = _valid_structure(W)
+    (isnothing(S) || isnothing(S.source)) && return false
+    threshold = _CONTROLLED_DETECT_TOL * maximum(abs, S.M)
+    cleaned = map(v -> abs(v) > threshold ? v : zero(v), S.M)
+    M, source = _scale_zero_certificate(cleaned), _scale_zero_certificate(S.source)
+    (isnothing(M) || isnothing(source)) && return false
+    for i in S.center:W.n:ψ.n
+        A = _scale_zero_certificate(ψ.Γ[mod1(i-1, ψ.n)])
+        B = _scale_zero_certificate(ψ.Γ[i])
+        C = _scale_zero_certificate(ψ.Γ[mod1(i+1, ψ.n)])
+        any(isnothing, (A, B, C)) && continue
+        _controlled_zero_block(A, B, C, source) && _controlled_zero_block(A, B, C, M) && return true
+    end
+    return false
+end
+
+const _MPO_EXACT_SUPPORT_BUDGET = 1_000_000
+
+# A repeated cell transfer is nilpotent exactly when its motif is. Drop
+# bond coordinates that vanish on either adjacent site as well: every
+# term in a physical word using one of those coordinates is already zero.
+function _mpo_support_cell(tensors)
+    n = length(tensors)
+    for p in 1:n÷2
+        n % p == 0 || continue
+        if all(i -> tensors[i] == tensors[mod1(i, p)], p+1:n)
+            tensors = view(tensors, 1:p)
+            break
         end
     end
-    k = size(ψ.Γ[1], 1) * size(W[1], 1)
-    logρ = _log_positive_radius(maps, vec(Matrix{Float64}(I, k, k)))
-    return logρ / 2
+    kept = map(eachindex(tensors)) do i
+        A = tensors[i]
+        B = tensors[mod1(i+1, length(tensors))]
+        findall(j -> !iszero(view(A, :, :, j)) && !iszero(view(B, j, :, :)), axes(A, 3))
+    end
+    any(isempty, kept) && return nothing
+    all(i -> length(kept[i]) == size(tensors[i], 3), eachindex(tensors)) && return tensors
+    return [tensors[i][kept[mod1(i-1, length(kept))], :, kept[i]] for i in eachindex(tensors)]
+end
+
+# For a right transfer with Kraus matrices K_s, the image of an environment
+# with support V has support span_s(K_s V). Keep one pivot column per row.
+function _exact_support_step(A, support)
+    rows = size(A, 1)
+    T = eltype(support)
+    basis = zeros(T, rows, rows)
+    pivots = falses(rows)
+    rank = 0
+    for s in axes(A, 2)
+        images = view(A, :, s, :) * support
+        for image in eachcol(images)
+            for i in 1:rows
+                pivot = image[i]
+                iszero(pivot) && continue
+                if pivots[i]
+                    image .-= pivot .* view(basis, :, i)
+                else
+                    basis[:, i] .= image ./ pivot
+                    pivots[i] = true
+                    rank += 1
+                    rank == rows && return Matrix{T}(I, rows, rows)
+                    break
+                end
+            end
+        end
+    end
+    return basis[:, pivots]
+end
+
+# Starting from the full seam space gives nested cell supports. A nonzero
+# support of unchanged dimension is invariant, and a vanishing one proves
+# nilpotence. Use exact arithmetic to avoid SVD roundoff and underflow.
+function _nilpotent_mpo_transfer(tensors)
+    seam = argmin(i -> size(tensors[i], 3), eachindex(tensors))
+    χ = size(tensors[seam], 3)
+    R = Rational{BigInt}
+    T = eltype(first(tensors)) <: Real ? R : Complex{R}
+    budget = _MPO_EXACT_SUPPORT_BUDGET - sum(length, tensors)
+    budget < 0 && return nothing
+    exact = [Array{T,3}(A) for A in tensors]
+    support = Matrix{T}(I, χ, χ)
+    while true
+        dim = size(support, 2)
+        for off in 0:(length(exact)-1)
+            A = exact[mod1(seam-off, length(exact))]
+            rows, phys, cols = size(A)
+            budget -= rows * phys * size(support, 2) * (rows + cols)
+            budget < 0 && return nothing
+            support = _exact_support_step(A, support)
+            isempty(support) && return true
+        end
+        size(support, 2) == dim && return false
+    end
+end
+
+# An ordinary long cell can trip the product-of-norms screen even though
+# its transfer is well resolved. If each local right transfer maps I to a
+# positive definite matrix with resolved support, their product does too.
+function _full_local_mpo_support(tensors)
+    return all(tensors) do A
+        M = reshape(A, size(A, 1), :)
+        size(M, 1) <= size(M, 2) || return false
+        scale = maximum(abs, M)
+        isfinite(scale) && scale > 0 || return false
+        values = svdvals(M ./ scale)
+        tol = 16 * eps(eltype(values)) * maximum(size(M))
+        return last(values) > tol * first(values)
+    end
+end
+
+_mpo_log_norm_bound(ψ, W) = sum(log(norm(ψ.Γ[i])) + log(norm(W[i])) for i in 1:ψ.n)
+
+# `lognorm` is the log norm per cell of the unnormalized result.
+#
+# The product of the local norms gives a cheap screen. Comparing the norm
+# of the whole cell with the absolute-value contraction would make the
+# decision change under tiling, since both norms are multiplied over sites.
+function _annihilated(lognorm, ψ, W::iMPO; contracted=nothing, logbound=_mpo_log_norm_bound(ψ, W))
+    margin = _ANNIHILATION_MARGIN * eps(Float64)
+    threshold = log(margin) + logbound
+    lognorm >= threshold && return false
+    _controlled_annihilation(ψ, W) && return true
+
+    tensors = isnothing(contracted) ? _contract_mpo(ψ, W).Γ : contracted
+    for i in eachindex(tensors)
+        C = tensors[i]
+        iszero(C) && return true
+        A, B = W[i], ψ.Γ[i]
+        # Allow a small multiple of the summation error at this site. The
+        # looser cell-level screen must not be used for the certification.
+        local_margin = 16 * size(B, 2) * eps(real(float(eltype(C))))
+        maximum(abs, C) <= local_margin * norm(A) * norm(B) || continue
+        absC = _contract_mpo_site(abs.(A), abs.(B))
+        if all(isfinite, absC) && all(abs.(C) .<= local_margin .* absC)
+            return true
+        end
+    end
+    support_cell = _mpo_support_cell(tensors)
+    isnothing(support_cell) && return true
+    _full_local_mpo_support(support_cell) && return false
+    nilpotent = _nilpotent_mpo_transfer(support_cell)
+    isnothing(nilpotent) || return nilpotent
+    throw(CanonicalFormError("cannot resolve whether the small MPO output vanishes within the exact support budget"))
 end
 
 # Transactional MPO application. `normalize_cells=false` skips the per-cell normalization of
@@ -1120,9 +1305,11 @@ function _apply_mpo!(ψ::iMPS, W::iMPO; maxdim, cutoff, truncerr, renormalize, r
     _validate_mpo_truncation(maxdim, cutoff, truncerr)
     _check_mpo_state(ψ, W)
     structure = structured ? _applicable_controlled_structure(ψ, W, renormalize) : nothing
+    logbound = _mpo_log_norm_bound(ψ, W)
     res = isnothing(structure) ? nothing :
         _apply_controlled(ψ, structure; maxdim, cutoff, truncerr, renormalize,
-                          recanonicalize, orth_tol)
+                          recanonicalize, orth_tol,
+                          min_log_norm=logbound + log(_CONTROLLED_DETECT_TOL / sqrt(eps(Float64))))
     if isnothing(res)
         path = :generic
         trial = _contract_mpo(ψ, W)
@@ -1136,23 +1323,19 @@ function _apply_mpo!(ψ::iMPS, W::iMPO; maxdim, cutoff, truncerr, renormalize, r
     # share the same cut. Finish the sample's gauge before committing either.
     if !isnothing(snapshot)
         if sliced
-            snapshot.Γ .= trial.Γ
-            snapshot.λ .= trial.λ
+            _commit_imps!(snapshot, trial)
             _precise_canonical!(snapshot; renormalize, reduce=false, orth_tol)
         else
             _copy_imps_state!(snapshot, trial)
         end
     end
-    _annihilated(lognorm, ψ, W) && throw(MPOAnnihilationError(
+    _annihilated(lognorm, ψ, W; logbound) && throw(MPOAnnihilationError(
         "the MPO maps the state to zero (norm per cell at the roundoff level)"))
     if sliced && !recanonicalize && renormalize && normalize_cells
         η = inner_product(trial)
         isfinite(η) && η > 0 && (trial.Γ[1] ./= sqrt(η))
     end
-    for i in 1:ψ.n
-        ψ.Γ[i] = trial.Γ[i]
-        ψ.λ[i] = trial.λ[i]
-    end
+    _commit_imps!(ψ, trial)
     return stats, path
 end
 
@@ -1210,21 +1393,20 @@ function trotter_mpos(layers, dt::Real; trotter::Symbol=:second, evolution::Symb
     cache = Dict{Tuple{Int,Float64},iMPO}()
     # A custom gate_map may mutate the supplied gate or captured terms.
     # Keep its individual calls and fresh exponentials.
+    pure = gate_map === identity
     exponentials = IdDict{Any,Dict{Float64,AbstractMatrix}}()
-    stage_gate(h, coeff, scale) = if gate_map === identity
-        by_coefficient = get!(() -> Dict{Float64,AbstractMatrix}(), exponentials, h)
-        get!(() -> _layer_exp(h, scale), by_coefficient, Float64(coeff))
+    stage_gate(h, coeff, scale) = if pure
+        _cached_trotter_gate!(() -> _layer_exp(h, scale), exponentials, h, coeff)
     else
         gate_map(_layer_exp(h, scale))
     end
-    mpos = iMPO[]
-    for (k, coeff) in stages
-        W = get!(cache, (k, Float64(coeff))) do
-            scale = _trotter_time_prefactor(dt, coeff, evolution)
-            gates = [(stage_gate(h, coeff, scale), i, j) for (h, i, j) in layers[k]]
-            layer_mpo(gates, n; cutoff, check=check && gate_map !== identity, d)
-        end
-        push!(mpos, W)
+    function build_stage(k, coeff)
+        scale = _trotter_time_prefactor(dt, coeff, evolution)
+        gates = [(stage_gate(h, coeff, scale), i, j) for (h, i, j) in layers[k]]
+        return layer_mpo(gates, n; cutoff, check=check && !pure, d)
+    end
+    mpos = map(stages) do (k, coeff)
+        pure ? get!(() -> build_stage(k, coeff), cache, (k, Float64(coeff))) : build_stage(k, coeff)
     end
     T = mapreduce(eltype, promote_type, mpos)
     return [W isa iMPO{T} ? W : iMPO([Array{T,4}(A) for A in W.W], W.n, _valid_structure(W)) for W in mpos]
@@ -1320,19 +1502,9 @@ end
 function _evolve_sequence!(ψ, mpos, merged, steps; maxdim, cutoff, truncerr, renormalize,
                            return_stats, structured, observe=nothing, every=1, orth_tol=nothing)
     stats, interval = _evolution_recorders(return_stats, observe, every; detailed_observation=true)
-    isnothing(observe) || observe(ψ, 0, nothing)
-    if isempty(mpos)
-        if !isnothing(observe)
-            for s in 1:steps
-                if s % every == 0 || s == steps
-                    sample = s == steps ? ψ : deepcopy(ψ)
-                    interval = _sample_evolution(observe, sample, s, interval; mpo=true)
-                end
-            end
-        end
+    if isempty(mpos) && isnothing(observe)
         return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, true))
     end
-    k = length(mpos)
     detail = return_stats === true || (return_stats === false && !isnothing(observe))
     apply_one!(state, W, last, total, interval; snapshot=nothing) = begin
         # Intermediate truncations are only renormalized: the next application
@@ -1346,31 +1518,29 @@ function _evolve_sequence!(ψ, mpos, merged, steps; maxdim, cutoff, truncerr, re
         end
         return nothing
     end
-    for s in 1:steps
+    function advance!(k, s, final, due, interval)
+        isnothing(k) && (k = length(mpos))
+        iszero(k) && return k, due && !final ? deepcopy(ψ) : ψ
         body = isnothing(merged) || s == 1 ? view(mpos, 1:k-1) :
                Iterators.flatten(((merged,), view(mpos, 2:k-1)))
         for W in body
             apply_one!(ψ, W, false, stats, interval)
         end
-        last_step = s == steps
-        due = !isnothing(observe) && (s % every == 0 || last_step)
         sample = ψ
-        if due && !last_step
+        if due && !final
             # Complete an isolated sample at time s·dt.
-            sample = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+            sample = _stage_imps(ψ)
             if isnothing(merged)
                 apply_one!(ψ, mpos[end], false, stats, interval; snapshot=sample)
             else
                 apply_one!(sample, mpos[end], true, nothing, interval)
             end
-        elseif isnothing(merged) || last_step
-            apply_one!(ψ, mpos[end], last_step, stats, interval)
+        elseif isnothing(merged) || final
+            apply_one!(ψ, mpos[end], final, stats, interval)
         end
-        if due
-            interval = _sample_evolution(observe, sample, s, interval; mpo=true)
-        end
+        return k, sample
     end
-    return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, true))
+    return _run_evolution_steps!(advance!, ψ, steps, stats, interval, observe, every; mpo=true)
 end
 
 #---------------------------------------------------------------------------------------------------
@@ -1397,12 +1567,13 @@ function energy_density(ψ::iMPS, terms::AbstractVector; n::Integer=ψ.n)
 end
 
 function _energy_observables(ψ, terms, n)
+    n > 0 || throw(ArgumentError("term period must be positive"))
     ψ.n % n == 0 || throw(ArgumentError("ψ.n = $(ψ.n) must be a multiple of the term period n = $n"))
     return Iterators.flatten(_term_observables(ψ, h, i, j, n) for (h, i, j) in terms)
 end
 
 function _term_observables(ψ, h, i, j, n)
-    a, b, _, _ = _support_span(h, i, j, n, size(ψ.Γ[1], 2))
+    a, b = _term_support(i, j, n)
     return Iterators.map(0:n:(ψ.n - 1)) do shift
         inds = [mod1(k + shift, ψ.n) for k in a:b]
         O = _operator_to_internal(h, Int[size(ψ.Γ[k], 2) for k in inds])
@@ -1430,7 +1601,8 @@ function _auto_layers(terms, n, d)
         for layer in layers
             candidate = vcat(layer, [t])
             ok = try
-                _bond_crossings_ok(candidate, n, d) && check_commuting(candidate; n, d)
+                supports, dd = _layer_supports(candidate, n, d)
+                isnothing(_crossing_conflict(supports, n)) && _check_commuting(candidate, supports, n, dd)
             catch err
                 err isa ArgumentError || rethrow()
                 false
@@ -1446,19 +1618,6 @@ function _auto_layers(terms, n, d)
     return layers
 end
 
-function _bond_crossings_ok(terms, n, d)
-    crossed = falses(n)
-    for (G, i, j) in terms
-        a, b, L, _ = _support_span(G, i, j, n, d)
-        for p in 1:L-1
-            c = mod1(a + p - 1, n)
-            crossed[c] && return false
-            crossed[c] = true
-        end
-    end
-    return true
-end
-
 # Validate the layers and compute spectral bounds before modifying the state.
 struct _ImagPrep
     layers::Vector{Vector{Any}}
@@ -1470,16 +1629,16 @@ end
 
 function _prepare_imaginary(terms_or_layers; n::Integer, d::Integer, validate_only::Bool=false)
     layers, terms = _layers_and_terms(terms_or_layers, n, d)
-    for (h, i, j) in terms
-        _support_span(h, i, j, n, d)
+    for (h, _, _) in terms
         ishermitian(h) || throw(ArgumentError("energy_fix! requires Hermitian terms"))
         all(isfinite, h) || throw(ArgumentError("energy_fix! requires finite terms"))
     end
     for layer in layers
-        _bond_crossings_ok(layer, n, d) || throw(ArgumentError(
+        supports, dd = _layer_supports(layer, n, d)
+        isnothing(_crossing_conflict(supports, n)) || throw(ArgumentError(
             "a layer has two gates (or two translates of one gate) crossing the same bond of " *
             "the $n-site cell; split it into separate layers"))
-        check_commuting(layer; n, d)
+        _check_commuting(layer, supports, n, dd)
     end
     validate_only && return nothing
     spectra = IdDict{Any,Tuple{Float64,Float64}}()
@@ -1525,9 +1684,17 @@ function _energy_fix_core!(ψ, prep::_ImagPrep, χ; target, tol, alpha, maxstep,
     dτ = alpha * residual
     while steps < maxstep && isfinite(dτ) && !iszero(dτ)
         Ws = _imaginary_trial_mpos(prep, dτ)
-        _evolve_sequence!(trial, Ws, nothing, 1; maxdim=χ, cutoff, truncerr=0.0,
-                          renormalize=true, return_stats=false, structured, orth_tol)
-        attempted = measure(trial) - target
+        evolved = try
+            _evolve_sequence!(trial, Ws, nothing, 1; maxdim=χ, cutoff, truncerr=0.0,
+                              renormalize=true, return_stats=false, structured, orth_tol)
+            true
+        catch err
+            # A large imaginary step can turn successive filters into
+            # mutually annihilating projections at working precision.
+            err isa MPOAnnihilationError || rethrow()
+            false
+        end
+        attempted = evolved ? measure(trial) - target : Inf
         steps += 1
         if abs(attempted) < abs(residual)
             _copy_imps_state!(ψ, trial)
@@ -1557,8 +1724,9 @@ terms are repeated with period `n`, and the energy is measured with
 Start with `dτ = alpha · (E − target)`; each trial applies a second-order imaginary-time
 step `trotter_mpos(layers, dτ; evolution=:imaginary)` truncated to `χ`.
 A trial that reduces `|E − target|` is accepted and the next `dτ` is predicted
-from the measured slope (growth clamped to a factor 2). On rejection, the
-trial restarts from the last accepted state and `dτ` is halved. `ψ` always holds
+from the measured slope (growth clamped to a factor 2). A trial that fails to
+reduce the residual or annihilates the trial state is rejected. The trial
+restarts from the last accepted state and `dτ` is halved. `ψ` always holds
 the last accepted state. Each term is shifted by a constant before
 exponentiation, which changes nothing after normalization but keeps the gates
 bounded.
@@ -1597,6 +1765,13 @@ function per_site_fidelity(ψ1::iMPS, ψ2::iMPS; normalize::Bool=false, kwargs..
     ψ1.n == ψ2.n || throw(ArgumentError("per_site_fidelity needs equal cell lengths"))
     return inner_product(ψ1, ψ2; tol=1e-14, kwargs...)^(1 / ψ1.n)
 end
+
+function per_site_fidelity(ψ1::DenseIMPS, ψ2::DenseIMPS; normalize::Bool=false, kwargs...)
+    normalize && return exp(log_per_site_fidelity(ψ1, ψ2; kwargs...))
+    ψ1.n == ψ2.n || throw(ArgumentError("per_site_fidelity needs equal cell lengths"))
+    logradius = _dominant_chain_eigenvalue(ψ1.Γ, ψ2.Γ; tol=1e-14, kwargs..., logabs=true)
+    return exp(logradius / ψ1.n)
+end
 export per_site_fidelity
 
 """
@@ -1609,6 +1784,7 @@ normalized projection `φ = P|ψ⟩/‖P|ψ⟩‖`. For a projector this is
 ScarFinder `loss`, so the two can be compared directly. Returns `Inf` if `P`
 annihilates `ψ`. `ψ` is not modified.
 
+An unresolved output at the roundoff scale raises [`CanonicalFormError`](@ref).
 `P` must be a projector (e.g. the blockade `∏(1 − n_j n_{j+1})` built with
 [`layer_mpo`](@ref)); the formula is not meaningful for other operators. The
 projection is computed without truncation. For the nearest-neighbour
@@ -1624,8 +1800,8 @@ function constraint_leakage(ψ::iMPS, P::iMPO)
         err isa MPOAnnihilationError || rethrow()
         return Inf
     end
-    _annihilated(lognorm, ψ, P) && return Inf
-    lognorm_in = log(inner_product(ψ)) / 2
+    _annihilated(lognorm, ψ, P; contracted=φ.Γ) && return Inf
+    lognorm_in = _dominant_chain_eigenvalue(ψ.Γ, ψ.Γ; logabs=true) / 2
     return max(-(lognorm - lognorm_in) / ψ.n, 0.0)
 end
 

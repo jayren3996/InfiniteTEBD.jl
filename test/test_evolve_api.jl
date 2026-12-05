@@ -52,23 +52,6 @@ end
     @test untouched.Γ == initial.Γ && untouched.λ == initial.λ
 end
 
-@testset "EVOLVE_FIXED_POLICY" begin
-    X = [0.0 1.0; 1.0 0.0]
-    G = kron(X, X)
-
-    psi_manual = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-    psi_evolve = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-
-    for _ in 1:3
-        applygate!(psi_manual, G, 1, 2; maxdim=4)
-        applygate!(psi_manual, G, 2, 1; maxdim=4)
-    end
-
-    @test evolve!(psi_evolve, [(G, 1, 2), (G, 2, 1)], 3; maxdim=4) === psi_evolve
-    @test psi_evolve.λ[1] ≈ psi_manual.λ[1] atol=1e-12
-    @test psi_evolve.λ[2] ≈ psi_manual.λ[2] atol=1e-12
-end
-
 @testset "EVOLVE_LOCAL_TRUNCATION_GROWS_WHEN_NEEDED" begin
     H = 1 / sqrt(2) * [1.0 1.0; 1.0 -1.0]
     CNOT = [1.0 0 0 0;
@@ -138,26 +121,6 @@ end
     ] atol=1e-15
 end
 
-@testset "TROTTER_DENSE_ACCURACY" begin
-    X = ComplexF64[0 1; 1 0]
-    Z = ComplexF64[1 0; 0 -1]
-    dt = 0.3
-
-    layers = [[(X, 1, 1)], [(Z, 1, 1)]]
-    U_exact = exp(-1im * dt * (X + Z))
-
-    U_second = gate_product(trotter_gates(layers, dt; trotter=:second))
-    U_fourth = gate_product(trotter_gates(layers, dt; trotter=:fourth))
-    U_fourth_opt = gate_product(trotter_gates(layers, dt; trotter=:fourth_opt))
-
-    err_second = opnorm(U_second - U_exact)
-    err_fourth = opnorm(U_fourth - U_exact)
-    err_fourth_opt = opnorm(U_fourth_opt - U_exact)
-
-    @test err_fourth < err_second
-    @test err_fourth_opt < err_second
-end
-
 @testset "TROTTER_GATE_CACHE_REUSES_FOR_REPEATED_COEFFS" begin
     # _materialize_trotter_gates caches exp(coeff * h) by matrix identity and coefficient
     # so palindromic Trotter schemes can reuse the matrix exponential when the
@@ -214,17 +177,15 @@ end
         _, layered_stats = evolve!(ψ_layered, layers, dt, steps; trotter, evolution, options...)
         _, prebuilt_stats = evolve!(ψ_prebuilt, gates, 1; options...)
         @test layered_stats == prebuilt_stats
+        @test maximum(length, ψ_layered.λ) <= options.maxdim
+        evolution === :real && (@test inner_product(ψ_layered) ≈ 1 atol=1e-6)
         @test layered_stats.max_discarded_weight > 0
         @test ψ_layered.Γ ≈ ψ_prebuilt.Γ
         @test ψ_layered.λ ≈ ψ_prebuilt.λ
     end
 end
 
-@testset "EVOLVE_SINGLE_SITE_CELL_UNDER_ADAPTIVE" begin
-    # The :adaptive chi-policy ratchets bond dim across bonds within a sweep,
-    # and across sweeps via the persisted ψ.λ. For n=1 cells there is exactly
-    # one bond (the wraparound), so the ratchet should still produce a
-    # monotonic bond-dim sequence over multiple evolve! calls.
+@testset "Evolution of a single-site cell preserves its bond dimension" begin
     Random.seed!(2026_05_26)
     X = ComplexF64[0 1; 1 0]
     Z = ComplexF64[1 0; 0 -1]
@@ -232,13 +193,11 @@ end
 
     psi = rand_iMPS(ComplexF64, 1, 2, 1)
     canonical!(psi)
-    bond_dims = Int[length(psi.λ[1])]
+    initial_dim = length(only(psi.λ))
     for _ in 1:5
-        evolve!(psi, [(G, 1, 1)], 3; chi_policy=:adaptive, maxdim=8)
-        push!(bond_dims, length(psi.λ[1]))
+        evolve!(psi, [(G, 1, 1)], 3; maxdim=8)
+        @test length(only(psi.λ)) == initial_dim
     end
-    @test all(bond_dims[i] >= bond_dims[i-1] for i in 2:length(bond_dims))
-    @test all(bond_dims .<= 8)
     @test isapprox(InfiniteTEBD.inner_product(psi), 1.0; atol=1e-8)
 end
 
@@ -259,12 +218,7 @@ end
     @test isapprox(InfiniteTEBD.inner_product(psi), 1.0; atol=1f-4)
 end
 
-@testset "EVOLVE_WRAPAROUND_GATE_UNDER_ADAPTIVE_POLICY" begin
-    # Wrap-around gates (j < i) used to leave the state non-canonical, and
-    # the :adaptive policy ratchets the bond dim across bonds within an
-    # evolve! sweep. Combining the two should produce a canonical state
-    # whose bond dim respects the ratchet — neither path should clobber
-    # the other.
+@testset "Evolution recanonicalizes across the unit-cell seam" begin
     Random.seed!(2026_05_25)
 
     # Inline right-canonical check to avoid pulling TestUtils into this file.
@@ -289,37 +243,13 @@ end
 
     psi = rand_iMPS(ComplexF64, 4, 2, 4)
     canonical!(psi)
-    initial_dims = length.(psi.λ)
     # Sweep: include both interior gates and the wrap (4, 1) gate.
     gates = [(G_wrap, 1, 2), (G_wrap, 2, 3), (G_wrap, 3, 4), (G_wrap, 4, 1)]
-    evolve!(psi, gates, 3; chi_policy=:adaptive, maxdim=8)
+    evolve!(psi, gates, 3; maxdim=8, recanonicalize=true)
 
     @test right_canonical_err(psi) < 1e-8
     @test isapprox(InfiniteTEBD.inner_product(psi), 1.0; atol=1e-8)
-    # Adaptive ratchet: bond dim never falls below initial.
-    @test all(length(psi.λ[i]) >= initial_dims[i] for i in 1:psi.n)
-end
-
-@testset "EVOLVE_FOURTH_ORDER_INTEGRATION" begin
-    # End-to-end check: evolve! consuming a fourth-order Trotter schedule on
-    # an iMPS should preserve norm and stay closer to the unitary evolution
-    # than :second at small dt. Previously the test suite only exercised
-    # fourth-order schemes at the gate-product level (TROTTER_DENSE_ACCURACY),
-    # so a regression in how evolve! wires the fourth-order stage list into
-    # the iMPS update loop could ship silently.
-    X = ComplexF64[0 1; 1 0]
-    Z = ComplexF64[1 0; 0 -1]
-    H = kron(X, X) + 0.3 * kron(Z, Z)
-    layers = [[(H, 1, 2)], [(H, 2, 1)]]
-
-    for scheme in (:fourth, :fourth_opt)
-        psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-        evolve!(psi, layers, 0.05, 5; trotter=scheme, evolution=:real, maxdim=8)
-        # Norm should hold up under unitary real-time evolution.
-        @test isapprox(InfiniteTEBD.inner_product(psi), 1.0; atol=1e-6)
-        # Bond dim should respect the cap.
-        @test maximum(length.(psi.λ)) <= 8
-    end
+    @test maximum(length, psi.λ) <= 8
 end
 
 @testset "TROTTER_ORDER_FROM_DT_SCALING" begin
@@ -337,21 +267,22 @@ end
     layers = [[(X, 1, 1)], [(Z, 1, 1)]]
     H_full = X + Z
 
-    function step_error(scheme, dt)
+    # Halve dt three times and share the dense reference across schemes.
+    dts = (0.4, 0.2, 0.1, 0.05)
+    exact = map(dt -> exp(-1im * dt * H_full), dts)
+    function step_error(scheme, dt, reference)
         U_trotter = gate_product(trotter_gates(layers, dt; trotter=scheme))
-        U_exact   = exp(-1im * dt * H_full)
-        return opnorm(U_trotter - U_exact)
+        return opnorm(U_trotter - reference)
     end
-
-    # Halve dt 3 times.
-    dts = [0.4, 0.2, 0.1, 0.05]
+    second = map((dt, ref) -> step_error(:second, dt, ref), dts, exact)
 
     for (scheme, expected_ratio) in (
         (:second,     8.0),
         (:fourth,     32.0),
         (:fourth_opt, 32.0),
     )
-        errs = [step_error(scheme, dt) for dt in dts]
+        errs = scheme === :second ? second : map((dt, ref) -> step_error(scheme, dt, ref), dts, exact)
+        scheme === :second || (@test all(errs .< second))
         # Sanity: errors should be strictly decreasing as dt shrinks (above
         # floating-point noise).
         @test all(errs[i] < errs[i-1] for i in 2:length(errs))
@@ -395,28 +326,50 @@ end
     @test_throws ArgumentError evolve!(psi, layers1, 0.1, 1; trotter=:fourth)
 end
 
-@testset "ADAPTIVE_POLICY_VALID_STATE" begin
-    X = [0.0 1.0; 1.0 0.0]
-    H = kron(X, X)
-    G = exp(-0.1im * H)
-    gates = [(G, 1, 2), (G, 2, 1)]
+@testset "Evolution reports the discarded weight from local SVD cuts" begin
+    for (n, span) in ((2, 2), (4, 3))
+        d = 3^span
+        weights = [0.8, 0.15, 0.05]
+        # The Householder map takes |00…0⟩ to ∑ₛ √pₛ |ss…s⟩.
+        v = zeros(d)
+        v[1:div(d - 1, 2):d] .= -sqrt.(weights)
+        v[1] += 1
+        G = I - (2 / sum(abs2, v)) * (v * v')
+        initial = product_iMPS(Float64, fill([1, 0, 0], n))
+        gates = [(G, 1, span)]
+        opts = (; maxdim=2, truncerr=1e-8)
 
-    psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-    evolve!(psi, gates, 2; chi_policy=:adaptive, maxdim=4)
-
-    @test all(λ -> all(λ .>= 0), psi.λ)
-    @test all(λ -> isapprox(norm(λ), 1.0; atol=1e-8), psi.λ)
-    @test all(Γ -> size(Γ, 1) == size(Γ, 3), psi.Γ)
+        ψ, detail = evolve!(deepcopy(initial), gates, 1; opts..., return_stats=true)
+        _, summary = evolve!(deepcopy(initial), gates, 1; opts..., return_stats=:summary)
+        update = only(detail.gate_updates)
+        @test getfield.(update.bond_stats, :bond) == collect(1:span-1)
+        @test first(update.bond_stats).saturated
+        @test !first(update.bond_stats).target_met
+        @test detail.max_discarded_weight ≈ 0.05
+        @test detail.sum_discarded_weight ≈ 0.05
+        @test detail.num_target_unmet == 1
+        @test all(key -> getproperty(detail, key) == getproperty(summary, key), keys(summary))
+        @test all(s -> abs2.(s) ≈ weights[1:2] / 0.95, ψ.λ[1:span-1])
+        @test inner_product(ψ) ≈ 1
+    end
 end
 
-@testset "ONE_SITE_ADAPTIVE_EVOLVE_DOES_NOT_SHRINK_UNRELATED_BONDS" begin
+@testset "Layered gate evolution rejects non-finite timesteps" begin
+    ψ = product_iMPS(ComplexF64, [[1, 0]])
+    layers = [[(Diagonal([1.0, -1.0]), 1, 1)]]
+    @test_throws ArgumentError trotter_gates(layers, Inf)
+    @test_throws ArgumentError evolve!(ψ, layers, NaN, 1)
+    @test ψ.Γ[1] == reshape([1, 0], 1, 2, 1)
+end
+
+@testset "One-site evolution leaves all bond dimensions intact" begin
     X = ComplexF64[0 1; 1 0]
     psi = InfiniteTEBD.rand_iMPS(ComplexF64, 3, 2, 3)
     before_lengths = length.(psi.λ)
 
-    evolve!(psi, [(X, 1, 1)], 1; chi_policy=:adaptive, maxdim=1, cutoff=0.0)
+    evolve!(psi, [(X, 1, 1)], 1; maxdim=1, cutoff=0.0)
 
-    @test length.(psi.λ)[2:3] == before_lengths[2:3]
+    @test length.(psi.λ) == before_lengths
 end
 
 @testset "GATE_FUSION_SAME_BOND" begin

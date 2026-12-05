@@ -10,9 +10,10 @@ using KrylovKit: eigsolve
 # to the compiler.
 import InfiniteTEBD: graded_space, spin_half_ops, schmidt_values
 import InfiniteTEBD: rand_iMPS, product_iMPS
-import InfiniteTEBD: iMPS, _validate_iMPS_bonds, _bond_dim
+import InfiniteTEBD: iMPS, _validate_iMPS_bonds
+import InfiniteTEBD: _stage_imps, _commit_imps!
 import InfiniteTEBD: canonical!, restore_canonical!
-import InfiniteTEBD: _resolve_svd_min, _validate_truncation_args, adaptive_bonddim
+import InfiniteTEBD: _resolve_svd_min, _validate_truncation_args
 import InfiniteTEBD: BondStat, _discarded_weight_choice, _gate_update_stats, _validate_gauge_checkpoint
 import InfiniteTEBD: _supports_gate_statistics
 
@@ -174,15 +175,6 @@ function _flatten_diagonal_blocks(λ::DiagonalTensorMap)
     return out
 end
 
-function adaptive_bonddim(
-    previous::Integer,
-    λ::DiagonalTensorMap;
-    kwargs...
-)
-    spectrum = (Float64(real(v)) for (_, blk) in blocks(λ) for v in blk.diag)
-    return InfiniteTEBD._adaptive_bonddim(previous, spectrum; kwargs...)
-end
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Chunk 4: Symmetric iMPS constructors + wraparound bond-space check
 # ─────────────────────────────────────────────────────────────────────────────
@@ -225,7 +217,7 @@ function _rand_symmetric_iMPS(pspace::VectorSpace,
     n > 0 || throw(ArgumentError("n must be positive (got $n)"))
     Γ = [randn(ComplexF64, vspaces[mod1(i - 1, n)] ⊗ pspace ← vspaces[i])
          for i in 1:n]
-    λ = [DiagonalTensorMap(ones(Float64, dim(vspaces[i])), vspaces[i])
+    λ = [DiagonalTensorMap(ones(Float64, reduceddim(vspaces[i])), vspaces[i])
          for i in 1:n]
     return iMPS(Γ, λ, n)
 end
@@ -241,6 +233,16 @@ _charge_add(::Val{:U1}, a::Integer, b::Integer) = Int(a) + Int(b)
 _charge_neg(::Val{:U1}, a::Integer)             = -Int(a)
 _charge_add(::Val{:Z2}, a::Integer, b::Integer) = mod(Int(a) + Int(b), 2)
 _charge_neg(::Val{:Z2}, a::Integer)             = mod(-Int(a), 2)
+
+# Entry k+1 contains all charges reachable from the seed after k sites.
+function _reachable_charges(v, charges, seed, n)
+    reached = Vector{Set{Int}}(undef, n + 1)
+    reached[1] = seed
+    for k in 1:n
+        reached[k + 1] = Set(_charge_add(v, a, c) for a in reached[k] for c in charges)
+    end
+    return reached
+end
 
 # Internal: deterministic single-lap closed charge walk 0 → … → 0 around the
 # unit cell, picking one physical charge per site. `R[k+1]` must be the set of
@@ -269,7 +271,7 @@ function _canonical_charge_loop(v::Val, pcharges::Vector{Int},
 end
 
 """
-    _auto_bond_spaces(sym, pspace, χ, n; flux=0) -> Vector of bond spaces
+    _auto_bond_spaces(sym, pspace, χ, n) -> Vector of bond spaces
 
 Build one graded bond space per bond of the unit cell — `out[k]` is the bond
 to the RIGHT of site `k` (matching `ψ.λ[k]`); bond `n` is the wraparound bond
@@ -295,8 +297,7 @@ so no flux-0 bond decoration can close and every site tensor would be
 identically zero. Example: spin-1/2 U(1) charges ±1 with odd `n` (any such
 cell carries a half-odd-integer net charge, so `n=1` is impossible).
 """
-function _auto_bond_spaces(sym::Symbol, pspace::VectorSpace, χ::Integer,
-                           n::Integer; flux::Integer=0)
+function _auto_bond_spaces(sym::Symbol, pspace::VectorSpace, χ::Integer, n::Integer)
     χi = Int(χ)
     ni = Int(n)
     # :Trivial has no grading and therefore no frustration: every bond is the
@@ -306,12 +307,7 @@ function _auto_bond_spaces(sym::Symbol, pspace::VectorSpace, χ::Integer,
     v = Val(sym)
     pcharges = sort!(unique(Int[_sector_int(s) for s in sectors(pspace)]))
 
-    # R[k+1]: cumulative charges reachable after k sites, seeded at 0.
-    R = Vector{Set{Int}}(undef, ni + 1)
-    R[1] = Set{Int}((0,))
-    for k in 1:ni
-        R[k + 1] = Set{Int}(_charge_add(v, a, c) for a in R[k] for c in pcharges)
-    end
+    R = _reachable_charges(v, pcharges, Set((0,)), ni)
 
     # Wraparound feasibility: some assignment of one physical charge per site
     # must sum to zero around the cell.
@@ -330,44 +326,23 @@ function _auto_bond_spaces(sym::Symbol, pspace::VectorSpace, χ::Integer,
     # is also a single-lap total, so a two-lap closed loop passes through t.
     # This enriches the wraparound bond beyond {0} while keeping every sector
     # on a closed charge loop. 0 itself always qualifies (feasibility above).
-    seed = Set{Int}(t for t in R[ni + 1] if _charge_neg(v, t) in R[ni + 1])
-
-    # Forward (from the seed) and backward (into the seed) reachable sets.
-    F = Vector{Set{Int}}(undef, ni + 1)
-    F[1] = seed
-    for k in 1:ni
-        F[k + 1] = Set{Int}(_charge_add(v, a, c) for a in F[k] for c in pcharges)
-    end
-    B = Vector{Set{Int}}(undef, ni + 1)
-    B[ni + 1] = seed
-    for k in ni:-1:1
-        B[k] = Set{Int}(_charge_add(v, b, _charge_neg(v, c))
-                        for b in B[k + 1] for c in pcharges)
-    end
-
+    seed = Set(t for t in R[end] if _charge_neg(v, t) in R[end])
+    F = _reachable_charges(v, pcharges, seed, ni)
     loop = _canonical_charge_loop(v, pcharges, R, ni)
 
     return map(1:ni) do k
-        # Sectors on bond k: reachable from the seed AND able to close back
-        # into it. Never empty: the canonical loop's bond-k charge qualifies.
-        cands = sort!(collect(intersect(F[k + 1], B[k + 1])))
+        # The seed is invariant under charge negation. A charge can return to
+        # the seed in n-k steps iff its negative is reachable in n-k steps.
+        from_end = F[ni - k + 1]
+        cands = [c for c in F[k + 1] if _charge_neg(v, c) in from_end]
         isempty(cands) && throw(ArgumentError(
             "_auto_bond_spaces: no closable sector on bond $k (internal " *
             "error — feasibility should have guaranteed at least one)"))
         anchor = loop[k + 1]
-        by_loop_distance = s -> (abs(s - anchor), abs(s), s)
-        if length(cands) > χi
-            order = sortperm(cands; by=by_loop_distance)
-            cands = sort!(cands[order[1:χi]])
-        end
-        m = length(cands)
-        per = χi ÷ m                       # ≥ 1 because m ≤ χ after trimming
-        dims = fill(per, m)
-        order = sortperm(cands; by=by_loop_distance)
-        for idx in order[1:(χi - per * m)] # distribute the remainder
-            dims[idx] += 1
-        end
-        graded_space(sym, [cands[j] => dims[j] for j in 1:m]...)
+        sort!(cands; by=s -> (abs(s - anchor), abs(s), s))
+        m = min(χi, length(cands))
+        per, rest = divrem(χi, m)
+        graded_space(sym, (cands[j] => (per + (j <= rest)) for j in 1:m)...)
     end
 end
 
@@ -416,7 +391,7 @@ function rand_iMPS(sym::Symbol, charges::AbstractVector{<:Integer};
     # matches the user's intent ("one basis state per charge label").
     P = sym === :Trivial ? ComplexSpace(length(charges)) :
                             graded_space(sym, [c => 1 for c in charges]...)
-    Vs = _auto_bond_spaces(sym, P, χ, n; flux=flux)
+    Vs = _auto_bond_spaces(sym, P, χ, n)
     return _rand_symmetric_iMPS(P, Vs)
 end
 
@@ -649,50 +624,6 @@ function _symmetric_gate_cut(A; maxdim, mindim, truncerr, cutoff, return_stats)
     end
     Uk, Sk, Vtk = _prefix_graded_svd(U, S, Vt, k, spectrum)
     return Uk, Sk, Vtk, info
-end
-
-# Experimental graded cut factorization. The reduced space retains sectors;
-# final rank selection is a single TensorKit SVD across the projected blocks.
-function _symmetric_qr_split(M::AbstractTensorMap, seed::AbstractTensorMap;
-                             maxdim::Integer, cutoff::Real=InfiniteTEBD.SVDTOL,
-                             projection_tol::Real, expansion::Integer=2)
-    _validate_truncation_args(maxdim, 1, 0.0, cutoff)
-    isfinite(projection_tol) && 0 <= projection_tol <= 1 ||
-        throw(ArgumentError("projection_tol must be in [0, 1]"))
-    expansion >= 0 || throw(ArgumentError("expansion must be nonnegative"))
-    codomain(seed) == domain(M) || throw(DimensionMismatch("seed must span the right leg of the graded cut"))
-    weight = norm(M)^2
-    isfinite(weight) && weight > 0 || throw(ArgumentError("invalid graded cut norm"))
-    tolerance = 100 * eps(typeof(weight))
-    strategy = truncrank(Int(maxdim)) & trunctol(; atol=Float64(cutoff))
-    sizes = [sector => min(min(size(A)...), max(1, size(block(seed, sector), 2) + expansion))
-             for (sector, A) in blocks(M)]
-    if any(width < min(size(block(M, sector))...) for (sector, width) in sizes)
-        I = sectortype(M)
-        reduced = I === Trivial ? ComplexSpace(only(sizes).second) : Vect[I](sizes...)
-        Q = zeros(eltype(M), domain(M) ← reduced)
-        for (sector, width) in sizes
-            width == 0 && continue
-            A = Matrix(block(M, sector))
-            previous = Matrix(block(seed, sector))
-            copyto!(block(Q, sector), InfiniteTEBD._projected_right_basis(A, previous, width))
-        end
-        U, S, Vt, _ = svd_trunc!(M * Q; trunc=strategy)
-        Vt = Vt * Q'
-        discarded = max(0, 1 - norm(S)^2 / weight)
-        if discarded <= tolerance || abs(discarded - projection_tol) <= tolerance
-            discarded = norm(M - U*S*Vt)^2 / weight
-        end
-        if discarded <= projection_tol
-            return U, S, Vt, (used_qr=true, projection_error=discarded, target_met=true)
-        end
-    end
-    U, S, Vt, _ = svd_trunc!(copy(M); trunc=strategy)
-    discarded = max(0, 1 - norm(S)^2 / weight)
-    if discarded <= tolerance || abs(discarded - projection_tol) <= tolerance
-        discarded = norm(M - U*S*Vt)^2 / weight
-    end
-    return U, S, Vt, (used_qr=false, projection_error=discarded, target_met=discarded <= projection_tol)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1043,7 +974,7 @@ Algorithm (injective setting):
    environments to the original wraparound bond before truncating.
 2. Take Hermitian square roots: `X = sqrt(R)`, `Y = sqrt(L)`.
 3. SVD: `X · Y = U · S · V'`. The canonical Schmidt spectrum on the
-   wraparound bond is `Λ = S` (optionally renormalised so `sum(Λ²) = 1`).
+   wraparound bond is `Λ = S` (optionally rescaled so `norm(Λ) = 1`).
 4. Apply the wraparound gauge `G = X · U`:
    - For `n = 1`, the gauge sandwiches the single tensor:
      `B_new = U' · X⁻¹ · B · X · U` and `ψ.λ[1] = Λ`.
@@ -1052,6 +983,8 @@ Algorithm (injective setting):
      are then re-canonicalised by a sitewise LQ and SVD sweep so
      that each individual `B_i` satisfies the right-canonical condition
      `Σ_s B_i B_i' = I`.
+5. If a bond was truncated, recompute the fixed points on the retained
+   state and restore its gauge before committing the result.
 
 The routine assumes an injective unit cell. Left and right eigenvalues
 must agree. That equality holds for adjoint transfers in general, so
@@ -1060,12 +993,10 @@ unique peripheral transfer eigenvalues need a separate check.
 Keyword arguments:
 - `maxdim::Integer = MAXDIM` — Hard rank cap on each bond.
 - `cutoff::Real = SVDTOL`    — Discard singular values below this threshold.
-- `renormalize::Bool = true` — Rescale every bond so `sum(Λ²) = 1`. With
-  `renormalize=false`, the wraparound Schmidt `Λ` retains its natural scale
-  from `M = X · Y`, but each `Γ` has already been divided by
-  `λ_max^(1/(2n))` so the global state is rescaled by `λ_max^{-1/2}`
-  relative to the input. If you need to preserve the input norm exactly,
-  capture `inner_product(ψ)` before calling `canonical!`.
+- `renormalize::Bool = true` — Rescale every bond so `norm(Λ) = 1`.
+  The site tensors are normalized per cell in either mode. With
+  `renormalize=false`, the Schmidt values retain the scale set by the
+  trace-normalized transfer environments in the final gauge.
 - `tol::Real = 1e-12`        — Convergence tolerance for `eigsolve`.
 - `maxiter::Integer = 200`   — Maximum Krylov restarts for `eigsolve`.
 - `noconverge::Symbol = :error` — How to react if the transfer-map
@@ -1089,6 +1020,47 @@ function canonical!(ψ::iMPS{<:AbstractTensorMap, <:DiagonalTensorMap};
     maxiter > 0 || throw(ArgumentError("maxiter must be positive"))
     noconverge in (:error, :warn, :ignore) ||
         throw(ArgumentError("noconverge must be :error, :warn or :ignore"))
+
+    # Factorizations replace the trial's TensorMaps, so the input stays
+    # intact even if the truncated state's transfer solve fails.
+    trial = _stage_imps(ψ)
+    _canonicalize_symmetric_trial!(trial; maxdim, cutoff, renormalize,
+                                   tol, maxiter, noconverge, noninjective)
+    return _commit_imps!(ψ, trial)
+end
+
+# Multiplicity-weighted dimension of a graded bond.
+_bond_dim(λ::DiagonalTensorMap) = dim(domain(λ)[1])
+
+function _canonicalize_symmetric_trial!(trial::SymmetricIMPS; maxdim, cutoff, renormalize,
+                                        tol=1e-12, maxiter=200, noconverge=:error,
+                                        noninjective=:ignore, keep_cell_scale=false)
+    log_rate = 0.0
+    while true
+        dims = _bond_dim.(trial.λ)
+        rate = _symmetric_canonical_pass!(trial; maxdim, cutoff, renormalize,
+                                          tol, maxiter, noconverge, noninjective)
+        keep_cell_scale && (log_rate += log(rate))
+        # The old environments apply only before a projection. Each
+        # further pass either finds the gauge at fixed rank or strictly
+        # reduces a bond, including rank deficiencies caused by the cut.
+        all(_bond_dim(λ) == d for (λ, d) in zip(trial.λ, dims)) && break
+    end
+    if keep_cell_scale
+        # Each pass removes sqrt(rate) from the cell. Restore their joint
+        # amplitude sitewise, including any norm lost to further cuts.
+        T = real(eltype(first(trial.Γ)))
+        scale = T(exp(log_rate / (2 * trial.n)))
+        isfinite(scale) && scale > 0 || throw(ArgumentError(
+            "symmetric gate output scale cannot be represented"))
+        trial.Γ .= trial.Γ .* scale
+    end
+    _validate_iMPS_bonds(trial.Γ, trial.λ, trial.n)
+    return trial
+end
+
+function _symmetric_canonical_pass!(ψ::SymmetricIMPS; maxdim, cutoff, renormalize,
+                                    tol, maxiter, noconverge, noninjective)
     n = ψ.n
     seam = _smallest_graded_seam(ψ)
     λ_r, R = _dominant_fixed_point(ψ; dir=:r, tol, maxiter, noconverge, seam)
@@ -1102,19 +1074,11 @@ function canonical!(ψ::iMPS{<:AbstractTensorMap, <:DiagonalTensorMap};
     R = _fixed_point_at_wrap(ψ, R, seam, :r)
     L = _fixed_point_at_wrap(ψ, L, seam, :l)
 
-    # Only commit after every local factorization and the resulting bond
-    # spaces have been validated. The trial uses replacement, not in-place
-    # writes to the input TensorMaps.
-    trial = iMPS(copy(ψ.Γ), copy(ψ.λ), n)
-
     # Rescale each Γ by λ_max^(1/(2n)) so the new unit-cell transfer eigenvalue
-    # becomes 1. After this, `Σ_s B_new · B_new' = I` will hold for the
-    # gauge-transformed state.
-    if λ_max > 0
-        scale = λ_max^(1 / (2 * n))
-        for i in 1:n
-            trial.Γ[i] = trial.Γ[i] / scale
-        end
+    # becomes 1 before the bond projections.
+    scale = λ_max^(1 / (2 * n))
+    for i in 1:n
+        ψ.Γ[i] = ψ.Γ[i] / scale
     end
 
     # 2. Principal square roots (Hermitian, block-positive).
@@ -1132,12 +1096,8 @@ function canonical!(ψ::iMPS{<:AbstractTensorMap, <:DiagonalTensorMap};
     renormalize && (Λ = Λ / nrm)
 
     # 4. Apply the wraparound gauge G = X·U and split for multi-site cells.
-    _absorb_gauge!(trial, X, Xinv, U, Λ;
-                   maxdim=maxdim, cutoff=cutoff, renormalize=renormalize)
-    _validate_iMPS_bonds(trial.Γ, trial.λ, n)
-    ψ.Γ .= trial.Γ
-    ψ.λ .= trial.λ
-    return ψ
+    _absorb_gauge!(ψ, X, Xinv, U, Λ; maxdim, cutoff, renormalize)
+    return λ_max
 end
 
 # Reabsorb the wraparound gauge into ψ.Γ and ψ.λ, then re-canonicalise any
@@ -1275,12 +1235,6 @@ end
 # Chunk 6: Symmetric applygate! for nearest-neighbour two-site gates
 # ─────────────────────────────────────────────────────────────────────────────
 
-# `_evolve_gate_sequence!` in Gate.jl asks each bond for its current dimension
-# via the internal `_bond_dim` accessor. For SymmetricIMPS each λ[i] is a
-# DiagonalTensorMap, so report the dimension of its bond space (summed across
-# sectors). Specialising this internal hook avoids piracy on `Base.length`.
-_bond_dim(λ::DiagonalTensorMap) = dim(domain(λ)[1])
-
 import InfiniteTEBD: applygate!
 
 """
@@ -1308,8 +1262,9 @@ controls. The default fixed-cap path applies the floor directly.
 `return_stats=true` returns `(ψ, stats)` with the same cut diagnostics as
 the dense method.
 
-`recanonicalize=true` runs the existing global canonicalization after a
-wrap-around gate, possibly truncating further. The reported statistics
+`recanonicalize=true` runs global canonicalization after the gate,
+possibly truncating further. With `renormalize=false`, the retained cell's
+amplitude is restored as a scalar per site. The reported statistics
 cover the local gate's bond cut. Use `gauge=:gram` with `renormalize=true`
 for a fixed-space gauge restoration after any individual gate.
 """
@@ -1383,17 +1338,16 @@ function applygate!(ψ::iMPS{<:AbstractTensorMap, <:DiagonalTensorMap},
         Γi_new = _absorb_diag_left(U * S, _diag_inverse(λL; cutoff=effective_cutoff))
     end
 
-    recanonicalize = recanonicalize && j < i
     staged = recanonicalize || !isnothing(gauge)
-    trial = staged ? iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n) : ψ
+    trial = staged ? _stage_imps(ψ) : ψ
     Γj_new = _vt_to_site_tensor(Vt)
     trial.Γ[i], trial.Γ[j], trial.λ[i] = Γi_new, Γj_new, S
-    recanonicalize && canonical!(trial; maxdim, cutoff=effective_cutoff, renormalize)
-    isnothing(gauge) || restore_canonical!(trial; method=gauge)
-    if staged
-        ψ.Γ .= trial.Γ
-        ψ.λ .= trial.λ
+    if recanonicalize
+        _canonicalize_symmetric_trial!(trial; maxdim, cutoff=effective_cutoff,
+                                       renormalize, keep_cell_scale=!renormalize)
     end
+    isnothing(gauge) || restore_canonical!(trial; method=gauge)
+    staged && _commit_imps!(ψ, trial)
     if return_stats
         stats = BondStat(i, info.chi_req, info.chi_keep, info.discarded_weight,
             info.saturated, info.target_met, info.smallest_kept_sv, info.largest_discarded_sv)
@@ -1407,21 +1361,24 @@ end
 # Chunk 7: Symmetric observables
 # ─────────────────────────────────────────────────────────────────────────────
 
-import InfiniteTEBD: ent_S, entanglement_entropy, expect, energy_density
+import InfiniteTEBD: ent_S, expect, energy_density
 
 """
     ent_S(ψ::SymmetricIMPS, i::Integer)
 
-Bipartite entanglement entropy of `ψ` across bond `i`, computed from the
-Schmidt spectrum on that bond. Reuses the dense path's
-`entanglement_entropy` helper after extracting the spectrum via
-`schmidt_values`.
+Bipartite entanglement entropy of `ψ` across bond `i`. Each reduced
+Schmidt value contributes with the dimension of its irrep.
 """
 function ent_S(ψ::iMPS{<:AbstractTensorMap, <:DiagonalTensorMap}, i::Integer)
-    vals = schmidt_values(ψ, i)
-    p = abs2.(vals)
-    p ./= sum(p)
-    return entanglement_entropy(p)
+    λ = ψ.λ[i]
+    total = norm(λ)^2
+    total > 0 && isfinite(total) || return 0.0
+    entropy = 0.0
+    for (sector, entries) in blocks(λ), value in entries.diag
+        p = abs2(value) / total
+        p > 1e-10 && (entropy -= dim(sector) * p * log(p))
+    end
+    return entropy
 end
 
 """

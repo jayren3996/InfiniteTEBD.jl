@@ -108,18 +108,14 @@ end
 end
 
 @testset "SVD_TRIM_AUTO_SELECTS_ITERATIVE_WHEN_REQUESTED" begin
-    # For a 200×200 matrix with maxdim=5, iterative should be used automatically
-    # when use_iterative=nothing.
-    n = 120
-    A = randn(ComplexF64, n, n)
-    A = A + A'
-
-    U, S, V = InfiniteTEBD.svd_trim(A; maxdim=5, svd_min=0.0, renormalize=false, use_iterative=nothing)
+    # The zeros off the diagonal trigger a warning only on the Gram path.
+    values = [16.0, 12.0, 8.0, 6.0, 4.0, range(1.0, 0.25; length=215)...]
+    A = Matrix(Diagonal(values))
+    _, S, _ = @test_logs (:warn, r"Gram-matrix approach") match_mode=:any InfiniteTEBD.svd_trim(
+        A; maxdim=5, svd_min=0.0, use_iterative=nothing)
 
     @test length(S) == 5
-    # The singular values should be the 5 largest
-    svd_full = svd(A)
-    @test S ≈ svd_full.S[1:5] atol=1e-8
+    @test S ≈ values[1:5] atol=1e-8
 end
 
 # =============================================================================

@@ -98,17 +98,12 @@ end
 
 function _apply_two_site_gate(G, A, B, λl, bond; maxdim, mindim, truncerr,
                               svd_min, renormalize, return_stats)
-    left, dleft, _ = size(A)
-    dright = size(B, 2)
     C = tensor_umul(G, tensor_group_2(A, B))
-    weighted = copy(C)
-    tensor_lmul!(λl, weighted)
-    factor, choice = _svd_rank_choice(reshape(weighted, left*dleft, :);
-        maxdim, mindim, truncerr, svd_min)
-    k = choice.chi_keep
-    S = factor.S[1:k]
-    Vt = factor.Vt[1:k, :]
-    tensors, spectra = _reconstruct_two_site(C, λl, S, Vt, dleft, dright; renormalize)
+    block = reshape(C, size(A, 1), size(A, 2), :)
+    left, S, Vt, choice = _inverse_free_gate_cut(block, λl;
+        maxdim, mindim, truncerr, svd_min, renormalize)
+    tensors = [left, reshape(Vt, :, size(B, 2), size(B, 3))]
+    spectra = [convert(Vector{eltype(λl)}, S)]
     if return_stats
         stats = BondStat(bond, choice.chi_req, choice.chi_keep,
             choice.discarded_weight, choice.saturated, choice.target_met,
@@ -118,11 +113,25 @@ function _apply_two_site_gate(G, A, B, λl, bond; maxdim, mindim, truncerr,
     return tensors, spectra
 end
 
-function _reconstruct_two_site(C, λl, S, Vt, dleft, dright; renormalize)
-    left, _, right = size(C)
+# The third leg of C indexes a right-isometric remainder. It can be the
+# complete right part of an adjacent gate or a single carry in a sweep.
+function _inverse_free_gate_cut(C, λl; maxdim, mindim, truncerr, svd_min, renormalize)
+    left, d, _ = size(C)
+    weighted = copy(C)
+    tensor_lmul!(λl, weighted)
+    factor, choice = _svd_rank_choice(reshape(weighted, left*d, :);
+        maxdim, mindim, truncerr, svd_min)
+    k = choice.chi_keep
+    S = factor.S[1:k]
+    Vt = factor.Vt[1:k, :]
+    return _reconstruct_gate_left(C, λl, S, Vt; renormalize), S, Vt, choice
+end
+
+function _reconstruct_gate_left(C, λl, S, Vt; renormalize)
+    left, d, _ = size(C)
     # From Λ_left C V = U S, reconstruct the stored left tensor using
     # C V rather than multiplying U S by a numerically large inverse.
-    left_tensor = reshape(reshape(C, left*dleft, :) * Vt', left, dleft, :)
+    left_tensor = reshape(reshape(C, left*d, :) * Vt', left, d, :)
     for a in eachindex(λl)
         iszero(λl[a]) && fill!(view(left_tensor, a, :, :), zero(eltype(left_tensor)))
     end
@@ -133,7 +142,12 @@ function _reconstruct_two_site(C, λl, S, Vt, dleft, dright; renormalize)
         S ./= scale
         left_tensor ./= scale
     end
-    return [left_tensor, reshape(Vt, :, dright, right)], [convert(Vector{eltype(λl)}, S)]
+    return left_tensor
+end
+
+function _reconstruct_two_site(C, λl, S, Vt, dleft, dright; renormalize)
+    left = _reconstruct_gate_left(reshape(C, size(C, 1), dleft, :), λl, S, Vt; renormalize)
+    return [left, reshape(Vt, :, dright, size(C, 3))], [convert(Vector{eltype(λl)}, S)]
 end
 #---------------------------------------------------------------------------------------------------
 export applygate!
@@ -169,17 +183,11 @@ Keyword arguments:
 - `renormalize=true`
   Whether to renormalize the retained Schmidt values.
 - `recanonicalize=false`
-  After a wrap-around gate (`j < i`), whether to re-canonicalise the unit
-  cell. The SVD chain inside `tensor_applygate!` keeps the affected block
-  right-canonical locally, and for unitary gates with no truncation it
-  preserves the global canonical form exactly — so the default `false`
-  skips the O(χ⁶) `canonical!` call, which is the right choice for real-time
-  unitary evolution. For non-unitary gates (e.g. imaginary-time
-  `exp(-dt·h)`), or whenever truncation discards weight, the wraparound seam
-  drifts from canonical form; pass `recanonicalize=true` so observables and
-  downstream truncations stay accurate. Note: over long unitary evolutions
-  the Vidal-gauge division by small Schmidt values accumulates drift too, so
-  re-canonicalise periodically if you need high accuracy.
+  Restore global canonical form after the update, including for single-site
+  and non-wrapping gates. This can truncate bonds outside the gate support.
+  The default keeps the cheaper local split. An untruncated unitary gate
+  preserves canonical form in exact arithmetic. Non-unitary gates or cuts
+  that discard weight can change the Schmidt environments outside their support.
 - `gauge=nothing`
   Request a fixed-bond-dimension gauge checkpoint after this gate with
   `:gram`, `:qr`, or `:auto`. Requires `renormalize=true` and
@@ -190,7 +198,7 @@ Keyword arguments:
 Returns:
 - `ψ` when `return_stats = false`.
 - `(ψ, stats)` when `return_stats = true`, where `stats.bond_stats` contains one
-  entry per updated internal bond.
+  entry per updated internal bond, before any global canonicalization.
 
 Notes:
 - For a one-site update with `i == j`, the operator is applied directly to the
@@ -233,34 +241,42 @@ function applygate!(
     _check_gate_eltype(ψ, G)
     i0, j0 = _normalize_gate_sites(ψ, i, j)
     _validate_gauge_checkpoint(ψ, gauge, renormalize, recanonicalize)
-    if !isnothing(gauge)
-        trial = iMPS(copy(ψ.Γ), copy(ψ.λ), ψ.n)
+    if recanonicalize || !isnothing(gauge)
+        trial = _stage_imps(ψ)
         i0 == j0 && (trial.Γ[i0] = copy(trial.Γ[i0]))
         result = applygate!(trial, G, i0, j0;
             maxdim, mindim, truncerr, svd_min=svd_floor, renormalize, return_stats)
-        restore_canonical!(trial; method=gauge)
-        ψ.Γ .= trial.Γ
-        ψ.λ .= trial.λ
+        if recanonicalize
+            if isone(ψ.n) && !renormalize
+                # The legacy one-site canonical! path normalizes even when
+                # renormalize=false. Preserve the scale of the gate output.
+                _canonical_truncate!(trial; maxdim, cutoff=svd_floor, truncerr=0.0, renormalize)
+            else
+                canonical!(trial; maxdim, cutoff=svd_floor, renormalize)
+            end
+        else
+            restore_canonical!(trial; method=gauge)
+        end
+        _commit_imps!(ψ, trial)
         return return_stats ? (ψ, result[2]) : ψ
     end
     if isequal(i0, j0)
-        tensor_umul!(G, ψ.Γ[i0])
-        if renormalize
-            # Single-site gates can be non-unitary (e.g. imaginary-time terms
-            # like exp(-dτ * h_local)), so renormalize must undo the norm
-            # change. A unitary gate cannot change the norm, and checking
-            # unitarity is O(d³) on the tiny physical dimension — so the hot
-            # real-time path skips the normalization entirely. The previous
-            # code ran a whole-unit-cell Krylov eigensolve (inner_product) on
-            # every renormalized single-site gate, costing ~20× the gate
-            # update itself for a mathematical no-op. Genuinely non-unitary
-            # gates keep the exact global norm computation: any local
-            # estimate goes stale as repeated non-unitary updates drive the
-            # state away from canonical form.
-            if norm(G' * G - I) > 1e-10 * size(G, 1)
-                scale = inner_product(ψ)
-                isfinite(scale) && scale > 0 && (ψ.Γ[i0] ./= sqrt(scale))
-            end
+        # A unitary gate preserves the norm. For a filter use the full-cell
+        # transfer of a trial update, since the other Schmidt environments
+        # may already be stale. An annihilating filter leaves ψ untouched.
+        if renormalize && !(norm(G' * G - I) <= 1e-10 * size(G, 1))
+            _finite_entries(G, "one-site gate")
+            trial = iMPS(copy(ψ.Γ), ψ.λ, ψ.n)
+            trial.Γ[i0] = copy(ψ.Γ[i0])
+            tensor_umul!(G, trial.Γ[i0])
+            scale = inner_product(trial)
+            isfinite(scale) && scale > 0 || throw(ArgumentError(
+                "cannot renormalize a gate update with zero or non-finite norm"))
+            trial.Γ[i0] ./= sqrt(scale)
+            _finite_entries(trial.Γ[i0], "normalized one-site tensor")
+            copyto!(ψ.Γ[i0], trial.Γ[i0])
+        else
+            tensor_umul!(G, ψ.Γ[i0])
         end
         if return_stats
             return ψ, (
@@ -309,15 +325,6 @@ function applygate!(
     for k in eachindex(inds)
         ψ.Γ[inds[k]] = Γs[k]
         ψ.λ[inds[k]] = λs[k]
-    end
-    # Wrap-around gates (j0 < i0) update the block in place but leave the
-    # wraparound seam non-canonical *unless* the gate is unitary AND no
-    # truncation occurred. The default `recanonicalize=false` keeps the fast
-    # path for unitary evolution; callers doing imaginary-time evolution (or
-    # who otherwise need a canonical state every step) opt in with
-    # `recanonicalize=true`.
-    if recanonicalize && j0 < i0
-        canonical!(ψ; maxdim, cutoff=svd_floor, renormalize)
     end
     return_stats && return ψ, _gate_update_stats(i0, j0, bond_stats)
     return ψ
@@ -373,12 +380,6 @@ function _check_gate_eltype(ψ::iMPS, G::AbstractMatrix)
     return nothing
 end
 
-function _updated_bond_indices(ψ::iMPS, i::Integer, j::Integer)
-    inds = collect(_gate_indices(ψ, i, j))
-    length(inds) <= 1 && return Int[]
-    return inds[1:end-1]
-end
-
 const _SUZUKI_FOURTH_P = 1 / (4 - 4^(1 / 3))
 const _BARTHEL_A1 = 0.09584850274120368
 const _BARTHEL_A2 = -0.07811115892163792
@@ -413,9 +414,8 @@ function _resolve_svd_min(svd_min::Union{Nothing,Real}, cutoff::Union{Nothing,Re
 end
 
 function _validate_chi_policy(chi_policy::Symbol)
-    chi_policy in (:fixed, :adaptive) ||
-        throw(ArgumentError("chi_policy must be one of :fixed or :adaptive"))
-    return nothing
+    chi_policy === :fixed || throw(ArgumentError(
+        "only chi_policy=:fixed is supported; use maxdim and truncerr to control truncation"))
 end
 
 function _validate_evolve_args(
@@ -513,6 +513,20 @@ function _sample_evolution(observe, ψ, step, stats; mpo=false)
     end
     observe(ψ, step, _evolution_report(stats, mpo))
     return _EvolutionStats(!isnothing(stats.updates))
+end
+
+# A step returns its next cursor and the state to report if a sample is due.
+# The cursor carries only what the sequence needs from its previous step.
+function _run_evolution_steps!(advance!, ψ, steps, stats, interval, observe, every; mpo=false)
+    isnothing(observe) || observe(ψ, 0, nothing)
+    cursor = nothing
+    for step in 1:steps
+        final = step == steps
+        due = !isnothing(observe) && (step % every == 0 || final)
+        cursor, sample = advance!(cursor, step, final, due, interval)
+        due && (interval = _sample_evolution(observe, sample, step, interval; mpo))
+    end
+    return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, mpo))
 end
 
 function _validate_trotter_scheme(num_layers::Integer, trotter::Symbol)
@@ -650,6 +664,7 @@ function trotter_stages(num_layers::Integer; trotter::Symbol=:second, steps::Int
 end
 
 function _trotter_time_prefactor(dt::Real, coeff::Real, evolution::Symbol)
+    isfinite(dt) || throw(ArgumentError("dt must be finite"))
     if evolution === :real
         return -1im * coeff * dt
     elseif evolution === :imaginary
@@ -660,6 +675,11 @@ end
 
 _trotter_gate_exp(h, scale) = exp(scale * h)
 _trotter_gate_exp(h::Diagonal, scale) = Diagonal(exp.(scale .* h.diag))
+
+function _cached_trotter_gate!(build, cache::IdDict{Any,Dict{Float64,T}}, h, coeff) where {T}
+    by_coefficient = get!(() -> Dict{Float64,T}(), cache, h)
+    return get!(build, by_coefficient, Float64(coeff))
+end
 
 function _materialize_trotter_gates(
     layers,
@@ -690,8 +710,7 @@ function _materialize_trotter_gates(
     for (layer_idx, coeff) in stages
         scale = _trotter_time_prefactor(dt, coeff, evolution)
         for (h, i, j) in layers[layer_idx]
-            by_coefficient = get!(() -> Dict{Float64, gate_type}(), cache, h)
-            G = get!(by_coefficient, Float64(coeff)) do
+            G = _cached_trotter_gate!(cache, h, coeff) do
                 convert(h isa Diagonal ? diagonal_type : Matrix{T}, _trotter_gate_exp(h, scale))
             end
             push!(gates, (G, i, j))
@@ -741,28 +760,18 @@ function _iterated_trotter_gates(layers, dt, steps; trotter, evolution)
     return _iterated_trotter_gates(parts, steps)
 end
 
-_initial_evolution_chi(ψ, chi_policy, mindim, maxdim) =
-    chi_policy === :adaptive ? min(maxdim, max(mindim, maximum(_bond_dim, ψ.λ; init=mindim))) : maxdim
-
 function _evolve_gate_sequence!(
     ψ::iMPS,
     gates;
     maxdim::Integer=MAXDIM,
     mindim::Integer=1,
     truncerr::Real=0.0,
-    svd_min::Union{Nothing,Real}=nothing,
-    cutoff::Union{Nothing,Real}=nothing,
+    svd_min::Real=SVDTOL,
     renormalize::Bool=true,
     recanonicalize::Bool=false,
-    chi_policy::Symbol=:fixed,
-    q::Real=1.0,
-    alpha::Real=0.1,
-    χ::Integer=_initial_evolution_chi(ψ, chi_policy, mindim, maxdim),
     stats=nothing,
     interval=nothing,
 )
-    svd_floor = _resolve_svd_min(svd_min, cutoff)
-    _validate_chi_policy(chi_policy)
     track = !isnothing(stats) || !isnothing(interval)
     for gate in gates
         G, i, j = gate
@@ -775,7 +784,7 @@ function _evolve_gate_sequence!(
                 maxdim,
                 mindim,
                 truncerr,
-                svd_min=svd_floor,
+                svd_min,
                 renormalize,
                 recanonicalize,
                 return_stats=true,
@@ -783,29 +792,10 @@ function _evolve_gate_sequence!(
             _record_evolution!(stats, update.bond_stats, maxdim, update)
             _record_evolution!(interval, update.bond_stats, maxdim, update)
         else
-            applygate!(ψ, G, i, j; maxdim, mindim, truncerr, svd_min=svd_floor, renormalize, recanonicalize)
-        end
-
-        if chi_policy === :adaptive
-            updated_bonds = _updated_bond_indices(ψ, i, j)
-            for bond in updated_bonds
-                χ = adaptive_bonddim(
-                    χ,
-                    ψ.λ[bond];
-                    mindim,
-                    maxdim,
-                    q,
-                    alpha,
-                    cutoff=svd_floor,
-                )
-            end
-            if !isempty(updated_bonds)
-                canonical!(ψ; maxdim=χ, cutoff=svd_floor, renormalize)
-            end
+            applygate!(ψ, G, i, j; maxdim, mindim, truncerr, svd_min, renormalize, recanonicalize)
         end
     end
-
-    return χ
+    return nothing
 end
 
 export trotter_gates
@@ -907,11 +897,9 @@ Keyword arguments:
 - `renormalize=true`
   Whether to renormalize Schmidt values after decomposition.
 - `recanonicalize=false`
-  Whether to re-canonicalise the unit cell after each wrap-around gate. The
-  default `false` is the fast path for unitary real-time evolution. For
-  imaginary-time evolution to a ground state, pass `recanonicalize=true` so
-  every step truncates in the canonical basis and the final observables are
-  accurate.
+  For dense states, restore global canonical form after each gate. Use this
+  for imaginary-time evolution when subsequent cuts and observables need
+  current Schmidt environments.
 - `gauge=nothing`
   Pass `:gram`, `:qr`, or `:auto` for a fixed-bond-dimension checkpoint
   after each full gate-list sweep. TensorKit supports `:gram`.
@@ -922,6 +910,7 @@ Keyword arguments:
   or `true` to also retain the detailed `gate_updates` history. The totals
   include summed, maximum and mean discarded weight, and counts of bond
   updates, saturation, retained dimensions at `maxdim`, and unmet targets.
+  Cuts made by an explicit `recanonicalize=true` pass are outside these statistics.
 - `observe=nothing`, `every=1`
   Call `observe(φ, k, stats)` at step zero, after every `every` full sweeps,
   and after the final sweep. `stats` is `nothing` at zero and describes the
@@ -963,8 +952,6 @@ function evolve!(
     svd_min::Union{Nothing,Real}=nothing,
     cutoff::Union{Nothing,Real}=nothing,
     chi_policy::Symbol=:fixed,
-    q::Real=1.0,
-    alpha::Real=0.1,
     renormalize::Bool=true,
     recanonicalize::Bool=false,
     gauge::Union{Nothing,Symbol}=nothing,
@@ -979,36 +966,17 @@ function evolve!(
 
     stats, interval = _evolution_recorders(return_stats, observe, every;
                                            statistics_supported=_supports_gate_statistics(ψ))
-    isnothing(observe) || observe(ψ, 0, nothing)
-    for step in 1:steps
+    function advance!(_, step, final, due, interval)
         trial = isnothing(gauge) ? ψ : deepcopy(ψ)
-        _evolve_gate_sequence!(
-            trial,
-            gates;
-            maxdim,
-            mindim,
-            truncerr,
-            svd_min=svd_floor,
-            chi_policy,
-            q,
-            alpha,
-            renormalize,
-            recanonicalize,
-            stats,
-            interval,
-        )
+        _evolve_gate_sequence!(trial, gates; maxdim, mindim, truncerr, svd_min=svd_floor,
+                               renormalize, recanonicalize, stats, interval)
         if !isnothing(gauge)
             restore_canonical!(trial; method=gauge)
-            ψ.Γ .= trial.Γ
-            ψ.λ .= trial.λ
+            _commit_imps!(ψ, trial)
         end
-        if !isnothing(observe) && (step % every == 0 || step == steps)
-            sample = step == steps ? ψ : deepcopy(ψ)
-            interval = _sample_evolution(observe, sample, step, interval)
-        end
+        return nothing, due && !final ? deepcopy(ψ) : ψ
     end
-
-    return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, false))
+    return _run_evolution_steps!(advance!, ψ, steps, stats, interval, observe, every)
 end
 
 """
@@ -1083,8 +1051,6 @@ function evolve!(
     svd_min::Union{Nothing,Real}=nothing,
     cutoff::Union{Nothing,Real}=nothing,
     chi_policy::Symbol=:fixed,
-    q::Real=1.0,
-    alpha::Real=0.1,
     renormalize::Bool=true,
     recanonicalize::Bool=false,
     gauge::Union{Nothing,Symbol}=nothing,
@@ -1101,7 +1067,7 @@ function evolve!(
         gates = trotter_gates(layers, dt; trotter, evolution)
         isempty(gates) || _check_gate_eltype(ψ, gates[1][1])
         return evolve!(ψ, gates, steps; maxdim, mindim, truncerr, svd_min=svd_floor,
-            chi_policy, q, alpha, renormalize, gauge, return_stats, observe, every)
+            renormalize, gauge, return_stats, observe, every)
     end
     stats, interval = _evolution_recorders(return_stats, observe, every;
                                            statistics_supported=_supports_gate_statistics(ψ))
@@ -1113,30 +1079,24 @@ function evolve!(
     head = iterate(gates)
     isnothing(head) || _check_gate_eltype(ψ, head[1][1])
 
-    controls = (; maxdim, mindim, truncerr, svd_min=svd_floor, chi_policy, q, alpha,
-                renormalize, recanonicalize)
+    controls = (; maxdim, mindim, truncerr, svd_min=svd_floor, renormalize, recanonicalize)
     if isnothing(observe)
         _evolve_gate_sequence!(ψ, gates; controls..., stats)
-    else
-        observe(ψ, 0, nothing)
-        χ = _initial_evolution_chi(ψ, chi_policy, mindim, maxdim)
-        for step in 1:steps
-            body = step == 1 ? parts.initial : Iterators.flatten((parts.boundary, parts.interior))
-            χ = _evolve_gate_sequence!(ψ, body; controls..., χ, stats, interval)
-            final_step = step == steps
-            if final_step
-                _evolve_gate_sequence!(ψ, parts.final; controls..., χ, stats, interval)
-            end
-            if step % every == 0 || final_step
-                sample = final_step ? ψ : deepcopy(ψ)
-                if !final_step && !isempty(parts.final)
-                    _evolve_gate_sequence!(sample, parts.final; controls..., χ, interval)
-                end
-                interval = _sample_evolution(observe, sample, step, interval)
-            end
-        end
+        return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, false))
     end
-    return isnothing(stats) ? ψ : (ψ, _evolution_report(stats, false))
+    function advance!(_, step, final, due, interval)
+        body = step == 1 ? parts.initial : Iterators.flatten((parts.boundary, parts.interior))
+        _evolve_gate_sequence!(ψ, body; controls..., stats, interval)
+        sample = ψ
+        if final
+            _evolve_gate_sequence!(ψ, parts.final; controls..., stats, interval)
+        elseif due
+            sample = deepcopy(ψ)
+            isempty(parts.final) || _evolve_gate_sequence!(sample, parts.final; controls..., interval)
+        end
+        return nothing, sample
+    end
+    return _run_evolution_steps!(advance!, ψ, steps, stats, interval, observe, every)
 end
 
 #---------------------------------------------------------------------------------------------------

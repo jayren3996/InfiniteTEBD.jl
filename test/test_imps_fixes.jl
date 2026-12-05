@@ -1,56 +1,12 @@
 using Test
 using LinearAlgebra
 using Random
-using ITensors: Index, inds
-import ITensorMPS   # qualified: it also exports truncate! and expect
 
 Random.seed!(20260525)
 
 @isdefined(InfiniteTEBD) || include("../src/InfiniteTEBD.jl")
 using .InfiniteTEBD: InfiniteTEBD, iMPS, rand_iMPS, product_iMPS, canonical!, expect, getindex
 using .InfiniteTEBD: MAXDIM, SVDTOL, SORTTOL, ZEROTOL
-
-#-----------------------------------------------------------------------
-# Issue 1: imps2mps converts product iMPS to finite MPS
-#-----------------------------------------------------------------------
-@testset "IMPS2MPS_PRODUCT_STATE" begin
-    ψ = product_iMPS(ComplexF64, [[1, 0]])
-    sites = [Index(2, "site=$i") for i in 1:4]
-    mps = InfiniteTEBD.imps2mps(ψ, sites)
-
-    @test mps isa ITensorMPS.AbstractMPS
-    @test length(mps) == length(sites)
-end
-
-@testset "IMPS2MPS_REPEATS_UNIT_CELL_TO_REQUESTED_LENGTH" begin
-    ψ = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-    sites = [Index(2, "site=$i") for i in 1:6]
-    mps = InfiniteTEBD.imps2mps(ψ, sites; L=length(sites))
-
-    @test mps isa ITensorMPS.AbstractMPS
-    @test length(mps) == length(sites)
-
-    # A window that covers a partial unit cell would glue mismatched Schmidt
-    # bases at its edge, so it is rejected rather than silently produced.
-    sites_odd = [Index(2, "site=$i") for i in 1:5]
-    @test_throws ArgumentError InfiniteTEBD.imps2mps(ψ, sites_odd; L=length(sites_odd))
-end
-
-@testset "IMPS2MPS_L1_DISTINCT_BOUNDARY_INDICES" begin
-    # For L == 1 the wrap-around convention collapses left == right onto the
-    # same Index, producing a self-contracted ITensor. The fix allocates a
-    # distinct boundary Index, so the resulting tensor has three independent
-    # legs.
-    ψ = product_iMPS(ComplexF64, [[1, 0]])
-    sites = [Index(2, "site=1")]
-    mps = InfiniteTEBD.imps2mps(ψ, sites; L=1)
-
-    @test mps isa ITensorMPS.AbstractMPS
-    @test length(mps) == 1
-    inds_t = inds(mps[1])
-    @test length(inds_t) == 3
-    @test length(unique(inds_t)) == 3
-end
 
 #-----------------------------------------------------------------------
 # Issue 2: Global constants have correct types

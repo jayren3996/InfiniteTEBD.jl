@@ -44,6 +44,96 @@ using Test
     end
 end
 
+@testset "Transfer scale over long cells" begin
+    n, δ = 120, 1e-3
+    up = product_iMPS(fill([1.0, 0.0], n))
+    almost_down = product_iMPS(fill([δ, sqrt(1 - δ^2)], n))
+    down = product_iMPS(fill([0.0, 1.0], n))
+    @test per_site_fidelity(up, almost_down) ≈ δ rtol=1e-13
+    @test log_per_site_fidelity(up, almost_down) ≈ log(δ) atol=1e-13
+    @test per_site_fidelity(up, down) == 0
+    @test log_per_site_fidelity(up, down) == -Inf
+    @test log_per_site_fidelity(up, almost_down; self_overlaps=(1.0, 1.0)) ≈ log(δ)
+
+    one_site = product_iMPS([[1.0, 0.0]])
+    @test log_per_site_fidelity(one_site, almost_down; period=2n) ≈ log(δ)
+
+    # A site-dependent scale cancels from the normalized overlap even when
+    # individual site transfers and the unit-cell radii exceed Float64 range.
+    for scale in (1e-170, 1e170)
+        a = iMPS(Float64, [scale .* A for A in up.Γ]; renormalize=false)
+        b = iMPS(Float64, [scale .* B for B in almost_down.Γ]; renormalize=false)
+        @test log_per_site_fidelity(a, b) ≈ log(δ) atol=5e-12
+    end
+end
+
+@testset "Weak surviving channel of a long mixed transfer" begin
+    function site(symbol, flip, x)
+        A = zeros(2, 5, 2)
+        A[1, symbol, 1] = sqrt(0.5)
+        A[2, 2, 2] = x
+        A[1, flip, 2] = sqrt(0.5)
+        A[2, flip, 1] = sqrt(1 - x^2)
+        return A
+    end
+
+    for (n, x) in ((120, 0.03), (240, 0.15), (120, 0.0))
+        bra = [site(1, 4, x) for _ in 1:n]
+        ket = [site(j == n ? 3 : 1, 5, x) for j in 1:n]
+        # Each self-transfer is normalized and injective after blocking two
+        # sites for x > 0. The common readout of sector 1 ceases at the last
+        # site and the weaker sector alone contributes to the mixed radius.
+        if iszero(x)
+            @test log_per_site_fidelity(bra, ket) == -Inf
+        else
+            @test log_per_site_fidelity(bra, ket) ≈ 2 * log(x) atol=2e-13
+            fit = mixed_logoverlap(bra, ket)
+            @test fit.logabs / n ≈ 2 * log(x) atol=2e-13
+            @test fit.gap_ratio == 0
+        end
+    end
+
+    # A nonzero normalized entry can fall below even the dense eigensolver's
+    # exponent range. The other, representable eigenvalue is subdominant.
+    D = reshape(diagm([1.0, 0.01, 10.0^-1.2]), 3, 1, 3)
+    swap = reshape([0.0 1 0; 1 0 0; 0 0 1], 3, 1, 3)
+    for n in (160, 200)
+        bra = [fill(D, n); [swap]]
+        ket = fill(ones(1, 1, 1), length(bra))
+        @test_throws ArgumentError mixed_logoverlap(bra, ket)
+    end
+end
+
+@testset "Scalar local transfer before prefix scaling" begin
+    δ = 1e-200
+    bra = [reshape([1.0, 0.0, δ], 1, 3, 1)]
+    ket = [reshape([0.0, 1.0, δ], 1, 3, 1)]
+    @test log_per_site_fidelity(bra, ket) ≈ 2 * log(δ) atol=2e-13
+    fit = mixed_logoverlap(bra, ket; derivatives=j -> (bra[j],))
+    @test fit.logabs ≈ 2 * log(δ) atol=2e-13
+    @test only(only(fit.gradient)) ≈ 1
+
+    orthogonal = [reshape([1.0, 0.0, 0.0], 1, 3, 1)]
+    @test log_per_site_fidelity(orthogonal, ket) == -Inf
+    @test mixed_logoverlap(orthogonal, ket).logabs == -Inf
+end
+
+@testset "Mixed overlap derivative with a growing suffix" begin
+    n, δ = 120, 1e-3
+    site(M) = cat(reshape(ComplexF64.(M), 2, 1, 2),
+                  reshape(ComplexF64[0.3 0.2; 0.1 0.4], 2, 1, 2); dims=2)
+    head = site([1.0 0; 0 0])
+    middle = site([δ 0; 0 1])
+    tail = site([1.0 0; 1 0])
+    bra = [head, fill(middle, n - 2)..., tail]
+    ket = fill(reshape(ComplexF64[1, 0], 1, 2, 1), n)
+    fit = mixed_logoverlap(bra, ket; derivatives=j -> (bra[j], im * bra[j]))
+    @test fit.logabs ≈ (n - 2) * log(δ) atol=5e-12
+    @test fit.gap_ratio == 0
+    @test all(g -> isapprox(first(g), 1; atol=2e-13), fit.gradient)
+    @test all(g -> iszero(last(g)), fit.gradient)
+end
+
 @testset "Matrix-free normalized overlap and strict failure" begin
     rng = MersenneTwister(421)
     χ = 12
@@ -74,6 +164,18 @@ end
     @test_throws ErrorException log_per_site_fidelity(raw, raw; tol=1e-24, maxiter=1)
     dense = maximum(abs, eigvals(InfiniteTEBD.gtrm(raw, raw)))
     @test inner_product(raw; strict=true) ≈ dense rtol=1e-12
+
+    # Append a physical level to a right-isometric entangled cell. The
+    # mixed transfer at each site is δ times the self transfer of a.
+    δ = 1e-3
+    empty_level = zeros(ComplexF64, χ, 1, χ)
+    a_long = iMPS(ComplexF64, repeat([cat(A, empty_level; dims=2) for A in a.Γ], 60);
+                  renormalize=false)
+    b_long = iMPS(ComplexF64, [cat(δ .* A[:, 1:2, :],
+                  sqrt(1 - δ^2) .* reshape(Matrix{ComplexF64}(I, χ, χ), χ, 1, χ);
+                  dims=2) for A in a_long.Γ]; renormalize=false)
+    @test log_per_site_fidelity(a_long, b_long) ≈ log(δ) atol=1e-12
+    @test per_site_fidelity(a_long, b_long) ≈ δ rtol=1e-12
 end
 
 @testset "Uneven mixed transfer seam" begin

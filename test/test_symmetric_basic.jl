@@ -11,7 +11,7 @@ using Random
 # (both are test dependencies and share some exported names like `dim`, `space`).
 using TensorKit: U1Irrep, Z2Irrep, ZNIrrep, SU2Irrep, Vect, dim, block, blocks, space, id,
                  ComplexSpace, sectortype, sectors, domain, codomain,
-                 AbstractTensorMap, DiagonalTensorMap, left_orth, ←, ⊗, @tensor,
+                 AbstractTensorMap, DiagonalTensorMap, TensorMap, ←, ⊗, @tensor,
                  numout, permute, svd_trunc!, truncrank, trunctol
 
 # Symbol-table reach into the loaded extension for internal helpers.
@@ -41,29 +41,20 @@ schmidt_values_from_S(S::DiagonalTensorMap) = _TKExt._flatten_diagonal_blocks(S)
     @test ψ.Γ == reference.Γ && ψ.λ == reference.λ
 end
 
-@testset "symmetric adaptive rank uses the shared stable reduction" begin
-    V = graded_space(:U1, 0=>1, 1=>1)
-    λ = DiagonalTensorMap([0.6, 0.8], V)
-    @test adaptive_bonddim(1, λ; q=1e6, alpha=0, maxdim=32) == 2
-    @test adaptive_bonddim(1, λ; q=1, alpha=1e100, maxdim=32) == 32
-end
+@testset "SU(2) Schmidt construction and entropy" begin
+    P = Vect[SU2Irrep](1=>1)
+    V = Vect[SU2Irrep](1//2=>1)
+    random_state = rand_iMPS(P, V, 2)
+    @test all(i -> schmidt_values(random_state, i) == [1.0], 1:2)
+    @test dim(domain(random_state.λ[1])[1]) == 2
 
-@testset "experimental graded QR cut uses a global rank cap" begin
-    Random.seed!(6018)
-    V = graded_space(:U1, -1=>8, 0=>9, 1=>8)
-    W = graded_space(:U1, -1=>2, 0=>2)
-    seed, _ = left_orth(randn(ComplexF64, V ← W))
-    M = randn(ComplexF64, V ← W) * seed' + 1e-5 * randn(ComplexF64, V ← V)
-    U, S, Vt, info = _TKExt._symmetric_qr_split(M, seed;
-        maxdim=4, projection_tol=1e-6, expansion=2)
-    @test info.used_qr && info.target_met
-    @test dim(domain(S)[1]) == 4
-    @test info.projection_error ≈ norm(M - U*S*Vt)^2/norm(M)^2 atol=1e-14
-    U, S, Vt, info = _TKExt._symmetric_qr_split(M, seed;
-        maxdim=4, projection_tol=0.0, expansion=2)
-    @test !info.used_qr && !info.target_met
-    @test dim(domain(S)[1]) == 4
-    @test info.projection_error ≈ norm(M - U*S*Vt)^2/norm(M)^2 atol=1e-14
+    # A normalized spin-1 AKLT tensor has one virtual spin-1/2
+    # multiplet, with a physical Schmidt weight of 1/2 for each state.
+    B = zeros(ComplexF64, V ⊗ P ← V)
+    block(B, SU2Irrep(1//2))[1, 1] = 1
+    ψ = iMPS([B], [DiagonalTensorMap([inv(sqrt(2.0))], V)], 1)
+    @test expect(ψ, id(P), 1, 1) ≈ 1
+    @test ent_S(ψ, 1) ≈ log(2)
 end
 
 @testset "fixed-space symmetric gauge restoration" begin
@@ -539,34 +530,126 @@ end
     end
 end
 
-@testset "canonical! on symmetric iMPS, n=4 product state" begin
-    # n=4 runs the _split_unit_cell! loop twice with the repartition step
-    # (sites 1 and 2). Same correctness target as n=3: each Γ stays a
-    # right-isometry per block.
-    ψ = product_iMPS(:U1, [-1, 1, 0], [1, -1, 1, -1])
-    canonical!(ψ)
-    @test ψ.n == 4
-    for k in 1:4
-        Γ = ψ.Γ[k]
-        @test dim(codomain(Γ)[1]) == 1
-        @test dim(domain(Γ)[1]) == 1
-        @tensor R[a; b] := Γ[a, s, c] * conj(Γ[b, s, c])
-        for (_, blk) in blocks(R)
-            @test isapprox(blk, Matrix{ComplexF64}(I, size(blk)); atol=1e-9)
-        end
+@testset "symmetric canonical! restores environments after truncation" begin
+    P = ComplexSpace(2)
+    V = ComplexSpace(2)
+    data = zeros(ComplexF64, 2, 2, 2)
+    data[:, 1, :] .= [sqrt(0.8) 0; 0 sqrt(0.2)]
+    data[:, 2, :] .= [0 sqrt(0.2); sqrt(0.8) 0]
+    B = TensorMap(data, V ⊗ P ← V)
+    Λ = DiagonalTensorMap(sqrt.([0.8, 0.2]), V)
+    for renormalize in (true, false)
+        ψ = iMPS([B], [Λ], 1)
+        @test expect(ψ, id(P), 1, 1) ≈ 1
+        @test canonical!(ψ; maxdim=1, renormalize) === ψ
+        @test schmidt_values(ψ, 1) ≈ [1.0]
+        @test expect(ψ, id(P), 1, 1) ≈ 1
+    end
+
+    # Keep the seam dimension and truncate only the internal bond.
+    W = ComplexSpace(3)
+    rng = MersenneTwister(6020)
+    tensors = [randn(rng, ComplexF64, V ⊗ P ← W),
+               randn(rng, ComplexF64, W ⊗ P ← V)]
+    ψ = iMPS(tensors, [DiagonalTensorMap(ones(3), W), Λ], 2)
+    canonical!(ψ; maxdim=2)
+    @test [length(schmidt_values(ψ, i)) for i in 1:2] == [2, 2]
+    for i in 1:2
+        A = ψ.Γ[i]
+        λl, λr = ψ.λ[mod1(i-1, 2)], ψ.λ[i]
+        @test expect(ψ, id(P), i, i) ≈ 1 atol=1e-10
+        @test norm(_TKExt._apply_site_transfer(A, id(domain(A)[1]), :r) -
+                   id(codomain(A)[1])) < 1e-10
+        @test norm(_TKExt._apply_site_transfer(A, λl * λl, :l) - λr * λr) < 1e-10
     end
 end
 
-@testset "canonical! on symmetric iMPS, n=3 product state" begin
-    # n=3 is the smallest unit cell that triggers the iterative `_split_unit_cell!`
-    # repartition (n=2 takes the terminal branch directly). A bond-dim-1 product
-    # state is deterministic — no Krylov, no random seed — and its right-canonical
-    # form is again bond-dim-1 with right isometries.
-    ψ = product_iMPS(:U1, [-1, 1, 0], [1, -1, 0])
+@testset "symmetric canonical! keeps the input when cutting annihilates the state" begin
+    P, V = ComplexSpace(5), ComplexSpace(3)
+    data = zeros(ComplexF64, 3, 5, 3)
+    transitions = ((1, 2, 0.5), (1, 3, 0.5), (2, 1, 0.9), (2, 2, 0.1), (3, 1, 1.0))
+    for (s, (a, b, p)) in enumerate(transitions)
+        data[a, s, b] = sqrt(p)
+    end
+    B = TensorMap(data, V ⊗ P ← V)
+    # The largest Schmidt direction has no self-transition.
+    Λ = DiagonalTensorMap(sqrt.([18, 10, 9] ./ 37), V)
+    ψ = iMPS([B], [Λ], 1)
+    before = deepcopy(ψ)
+    @test_throws ArgumentError canonical!(ψ; maxdim=1)
+    @test ψ.Γ == before.Γ && ψ.λ == before.λ
+end
+
+@testset "symmetric recanonicalization after a gate inside the cell" begin
+    P, V, W = ComplexSpace(2), ComplexSpace(1), ComplexSpace(2)
+    p = reshape(ComplexF64[1, 0], 1, 2, 1)
+    dimer_left = reshape(ComplexF64[1, 0, 0, 1] / sqrt(2), 1, 2, 2)
+    dimer_right = reshape(ComplexF64[1, 0, 0, 1], 2, 2, 1)
+    Γ = [TensorMap(p, V ⊗ P ← V), TensorMap(dimer_left, V ⊗ P ← W),
+         TensorMap(dimer_right, W ⊗ P ← V)]
+    λ = [DiagonalTensorMap([1.0], V), DiagonalTensorMap([1.0, 1.0] / sqrt(2), W),
+         DiagonalTensorMap([1.0], V)]
+    ψ = iMPS(Γ, λ, 3)
+    G = id(P) ⊗ DiagonalTensorMap([1.0, 0.5], P)
+    Z = DiagonalTensorMap([1.0, -1.0], P)
+    applygate!(ψ, G, 1, 2; recanonicalize=true)
+    @test expect(ψ, Z, 2, 2) ≈ 0.6
+    @test expect(ψ, Z, 3, 3) ≈ 0.6
+end
+
+@testset "symmetric gate recanonicalization preserves requested cell scale" begin
+    for (i, j) in ((1, 2), (4, 1)), recanonicalize in (false, true), renormalize in (false, true)
+        ψ = product_iMPS(:U1, [-1, 1], [1, -1, 1, -1])
+        P = codomain(ψ.Γ[1])[2]
+        G = 2 * id(P ⊗ P)
+        applygate!(ψ, G, i, j; recanonicalize, renormalize)
+        # The virtual spaces have dimension one, so the squared cell norm
+        # is the product of the squared site norms.
+        @test prod(norm.(ψ.Γ))^2 ≈ (renormalize ? 1.0 : 4.0)
+    end
+
+    # The gate on (1, 2) sees a rank-one cut. Global recanonicalization
+    # then cuts the dimer bond (2, 3) and removes its retained norm on a
+    # second pass. The final cell should retain only 4 * p of the weight.
+    P, V, W = ComplexSpace(2), ComplexSpace(1), ComplexSpace(2)
+    p = 0.8
+    Γ = [TensorMap(reshape(ComplexF64[1, 0], 1, 2, 1), V ⊗ P ← V),
+         TensorMap(reshape(ComplexF64[sqrt(p), 0, 0, sqrt(1 - p)], 1, 2, 2), V ⊗ P ← W),
+         TensorMap(reshape(ComplexF64[1, 0, 0, 1], 2, 2, 1), W ⊗ P ← V)]
+    λ = [DiagonalTensorMap([1.0], V), DiagonalTensorMap(sqrt.([p, 1 - p]), W),
+         DiagonalTensorMap([1.0], V)]
+    for renormalize in (false, true)
+        ψ = iMPS(copy(Γ), copy(λ), 3)
+        applygate!(ψ, 2 * id(P ⊗ P), 1, 2; recanonicalize=true, renormalize, maxdim=1)
+        @test all(i -> length(schmidt_values(ψ, i)) == 1, 1:ψ.n)
+        @test prod(norm.(ψ.Γ))^2 ≈ (renormalize ? 1.0 : 4p)
+    end
+end
+
+@testset "symmetric gate recanonicalization keeps input on a zero-norm update" begin
+    P, V = ComplexSpace(3), ComplexSpace(2)
+    data = zeros(ComplexF64, 2, 3, 2)
+    data[1, 1, 2] = data[2, 2, 1] = inv(sqrt(2.0))
+    data[:, 3, :] = Matrix{ComplexF64}(I, 2, 2) / sqrt(2.0)
+    A = TensorMap(data, V ⊗ P ← V)
+    Λ = DiagonalTensorMap(fill(inv(sqrt(2.0)), 2), V)
+    G = DiagonalTensorMap([1.0, 0.0, 0.0], P) ⊗ DiagonalTensorMap([0.0, 0.0, 1.0], P)
+    # The local block survives the cut. The two filters select E₁₂ and I,
+    # which together give a nilpotent cell transfer.
+    for (i, j) in ((1, 2), (2, 1)), renormalize in (false, true)
+        ψ = iMPS([A, A], [Λ, Λ], 2)
+        before = deepcopy(ψ)
+        @test_throws ArgumentError applygate!(ψ, G, i, j; recanonicalize=true, renormalize)
+        @test ψ.Γ == before.Γ && ψ.λ == before.λ
+    end
+end
+
+@testset "canonical! on symmetric iMPS, n=4 product state" begin
+    # Four sites exercise repeated repartitioning, including a neutral site.
+    ψ = product_iMPS(:U1, [-1, 1, 0], [1, -1, 0, 0])
     canonical!(ψ)
-    @test ψ.n == 3
-    # Every site stays bond-dim 1 and remains a right-isometry: ⟨Γ|Γ⟩ = 1 per block.
-    for k in 1:3
+    @test ψ.n == 4
+    for k in 1:4
         Γ = ψ.Γ[k]
         @test dim(codomain(Γ)[1]) == 1
         @test dim(domain(Γ)[1]) == 1
@@ -828,38 +911,6 @@ end
         Vl_next = codomain(ψ.Γ[mod1(i + 1, ψ.n)])[1]
         @test Vr == Vl_next
     end
-end
-
-@testset "adaptive_bonddim works on DiagonalTensorMap" begin
-    # `chi_policy=:adaptive` calls `adaptive_bonddim(χ, ψ.λ[bond]; …)` inside
-    # `_evolve_gate_sequence!`. Before the symmetric overload was added this
-    # crashed with `MethodError` because the dense definition requires
-    # `λ::AbstractVector`. The extension's specialisation flattens the
-    # per-sector diagonal and delegates to the dense routine.
-    P = graded_space(:U1, 1=>1, -1=>1)
-    # Mixed-parity bond space (the previous pure-even choice was
-    # charge-frustrated and produced a zero state; it is rejected now).
-    V = graded_space(:U1, 0=>1, 1=>1, -1=>1, 2=>1, -2=>1)
-    Random.seed!(42)
-    ψ = rand_iMPS(P, V, 2)
-    canonical!(ψ)
-
-    # Direct call: same answer as flattened path.
-    flat = schmidt_values(ψ, 1)
-    direct = adaptive_bonddim(1, ψ.λ[1]; mindim=1, maxdim=16, q=1.0, alpha=0.1, cutoff=1e-12)
-    flatd  = adaptive_bonddim(1, flat;    mindim=1, maxdim=16, q=1.0, alpha=0.1, cutoff=1e-12)
-    @test direct == flatd
-
-    # End-to-end: evolve! with chi_policy=:adaptive runs without MethodError.
-    # Use a Néel product state so post-gate canonicalisation is deterministic
-    # (random states can give Krylov a near-degenerate transfer matrix to start
-    # from on the second canonical! call, an orthogonal pre-existing flake).
-    ψp = product_iMPS(:U1, [-1, 1], [1, -1])
-    Pp = codomain(ψp.Γ[1])[2]
-    Iop = id(ComplexF64, Pp ⊗ Pp)
-    gates = [(Iop, 1, 2), (Iop, 2, 1)]
-    evolve!(ψp, gates, 3; maxdim=8, chi_policy=:adaptive)
-    @test ψp.Γ[1] isa AbstractTensorMap
 end
 
 @testset "evolve! propagates cutoff to symmetric applygate!" begin

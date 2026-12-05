@@ -100,6 +100,48 @@ function _renormalize_singular_values!(S::AbstractVector)
     return S
 end
 #---------------------------------------------------------------------------------------------------
+function _physical_leg_blas(umat, Γ)
+    T = eltype(Γ)
+    Dl = size(Γ, 1)
+    # Wide physical legs and skinny slabs benefit from TensorOperations'
+    # packed multiply. Use the slab kernel for small, reasonably shaped maps.
+    Dl >= 4 && max(size(umat)...) <= min(128, 8Dl) || return false
+    return T <: LinearAlgebra.BlasFloat && umat isa StridedMatrix{T} &&
+           Γ isa StridedArray{T,3} && stride(umat, 1) == stride(Γ, 1) == 1
+end
+
+function _physical_leg_dims(umat, Γ)
+    Dl, d, Dr = size(Γ)
+    size(umat, 2) == d || throw(DimensionMismatch(
+        "umat is $(size(umat)) but Γ has physical dim $d"))
+    return (Dl, size(umat, 1), Dr)
+end
+
+# The destination must not alias either input. Each slice can have its own leading
+# dimension, for example when writing into an endpoint channel block.
+function _physical_leg_slabs!(dest, umat, Γ)
+    umat_t = transpose(umat)
+    for r in axes(Γ, 3)
+        mul!(view(dest, :, :, r), view(Γ, :, :, r), umat_t)
+    end
+    return dest
+end
+
+function _physical_leg_mul!(dest, umat, Γ)
+    dims = _physical_leg_dims(umat, Γ)
+    size(dest) == dims || throw(DimensionMismatch(
+        "destination is $(size(dest)) but the physical contraction has shape $dims"))
+    if umat isa Diagonal
+        dest .= Γ .* reshape(umat.diag, 1, :, 1)
+        return dest
+    end
+    if _physical_leg_blas(umat, Γ) && dest isa StridedArray{eltype(Γ),3} && stride(dest, 1) == 1
+        return _physical_leg_slabs!(dest, umat, Γ)
+    end
+    dest .= tensor_umul(umat, Γ)
+    return dest
+end
+
 """
     tensor_umul(umat, Γ) 
 
@@ -113,20 +155,23 @@ Parameters:
   leg acted on by `umat`.
 
 Returns:
-- A new tensor with the same shape as `Γ`.
+- A new tensor of shape `(Dl, size(umat, 1), Dr)`.
 
 Notes:
 - This is not in-place.
-- The matrix dimension of `umat` must match the physical dimension `d`.
+- The number of columns of `umat` must match the physical dimension `d`.
 """
 function tensor_umul(umat::AbstractMatrix, Γ::AbstractArray{<:Number, 3})
+    if _physical_leg_blas(umat, Γ)
+        dest = Array{eltype(Γ)}(undef, _physical_leg_dims(umat, Γ))
+        return _physical_leg_slabs!(dest, umat, Γ)
+    end
     @tensor Γ_new[:] := umat[-2,1] * Γ[-1,1,-3]
     Γ_new
 end
 
 function tensor_umul(umat::Diagonal, Γ::AbstractArray{<:Number,3})
-    size(umat, 1) == size(Γ, 2) || throw(DimensionMismatch(
-        "diagonal operator has size $(size(umat)); tensor has physical dim $(size(Γ, 2))"))
+    _physical_leg_dims(umat, Γ)
     return Γ .* reshape(umat.diag, 1, :, 1)
 end
 
@@ -265,6 +310,15 @@ function _svd_with_fallback(mat::AbstractMatrix)
     end
 end
 
+_svd_retained_count(vals, maxdim, svd_min) =
+    isempty(vals) ? 0 : max(1, min(maxdim, count(>=(svd_min), vals)))
+
+function _retained_svd_factors(res, len, renormalize)
+    S = res.S[1:len]
+    renormalize && _renormalize_singular_values!(S)
+    return res.U[:, 1:len], S, res.Vt[1:len, :]
+end
+
 function _iterative_svd_trim(
     mat::AbstractMatrix;
     maxdim::Integer=MAXDIM,
@@ -276,35 +330,20 @@ function _iterative_svd_trim(
     T = eltype(mat)
     SType = typeof(sqrt(float(real(zero(T)))))
 
-    # Use eigsolve on the gram matrix to get the top singular values
-    # For a matrix A, the singular values are sqrt(eigenvalues of A'*A)
-    # We compute the top k eigenvalues of A'*A
-    # WARNING: This path squares condition numbers and is only safe for well-conditioned matrices.
+    # Gram eigenvalues are the squared singular values. Work on the smaller
+    # side, applying the Gram operator without forming it.
     maxabs = maximum(abs, mat)
     if maxabs > 0 && minimum(abs, mat) / maxabs < sqrt(eps(Float64))
         @warn "iterative SVD path used on a potentially ill-conditioned matrix; " *
               "the Gram-matrix approach squares condition numbers and may lose accuracy"
     end
 
-    # Choose which gram matrix to use based on dimensions
-    if m <= n
-        # Compute A * A' (m × m)
-        f = x -> mat * (mat' * x)
-        v0 = randn(T, m)
-    else
-        # Compute A' * A (n × n)
-        f = x -> mat' * (mat * x)
-        v0 = randn(T, n)
-    end
-
-    # eigsolve operates on the Gram matrix, whose eigenvalues are σ². The
-    # residual tolerance therefore needs to be on the σ² scale, not σ — passing
-    # tol=svd_min would give singular-value precision of only sqrt(svd_min).
-    # Clamp below at machine precision to avoid asking for sub-eps residuals.
+    factor = m <= n ? mat : mat'
+    f = x -> factor * (factor' * x)
+    v0 = randn(T, size(factor, 1))
+    # Scale the tolerance for σ², with machine precision as its floor.
     eig_tol = max(svd_min^2, eps(real(SType)))
-    # KrylovKit errors when howmany exceeds krylovdim (default 30), so any
-    # maxdim > 30 needs an explicit subspace size. k ≤ length(v0) always, so
-    # the clamp keeps krylovdim ≥ k while never exceeding the problem size.
+    # KrylovKit needs krylovdim ≥ k, including for maxdim above its default 30.
     kdim = min(max(30, k + 5), length(v0))
     vals, vecs, info = eigsolve(f, v0, k, :LM; ishermitian=true, tol=eig_tol, krylovdim=kdim)
     if info.converged < min(k, length(vals))
@@ -314,44 +353,18 @@ function _iterative_svd_trim(
     # Clip negative eigenvalues from numerical noise, but keep at least the
     # leading Ritz value to match the dense path when every singular value is
     # below svd_min.
-    ritz = sort(
-        [(SType(sqrt(max(real(val), 0.0))), vec) for (val, vec) in zip(vals, vecs)];
-        by=first,
-        rev=true,
-    )
-    svals = SType[]
-    svecs = Vector{Vector{T}}()
-    for (sval, vec) in ritz
-        push!(svals, sval)
-        push!(svecs, vec)
-    end
-
-    len = min(maxdim, count(>=(svd_min), svals))
-    if !isempty(svals)
-        len = max(1, len)
-    end
-
-    S = svals[1:len]
+    svals = SType[sqrt(max(real(val), 0.0)) for val in vals]
+    len = _svd_retained_count(svals, maxdim, svd_min)
+    kept = sortperm(svals; rev=true)[1:len]
+    S = svals[kept]
     if any(s -> 0 < s <= ZEROTOL, S)
-        res = _svd_with_fallback(mat)
-        vals = res.S
-        dense_len = min(maxdim, count(>=(svd_min), vals))
-        if !isempty(vals)
-            dense_len = max(1, dense_len)
-        end
-        U = res.U[:, 1:dense_len]
-        Sdense = vals[1:dense_len]
-        V = res.Vt[1:dense_len, :]
-        if renormalize
-            _renormalize_singular_values!(Sdense)
-        end
-        return U, Sdense, V
+        return svd_trim(mat; maxdim, svd_min, renormalize)
     end
 
+    Q = hcat(vecs[kept]...)
     if m <= n
-        # U vectors are the eigenvectors of A*A'
-        U_mat = hcat(svecs[1:len]...)
-        # V = S^{-1} * U' * A
+        # Vt = S⁻¹ * U' * mat
+        U_mat = Q
         V_mat = similar(mat, len, n)
         for i in 1:len
             if S[i] > 0
@@ -361,24 +374,19 @@ function _iterative_svd_trim(
             end
         end
     else
-        # V vectors are the eigenvectors of A'*A
-        Vt_mat = hcat(svecs[1:len]...)
-        # U = A * V * S^{-1}
+        # U = mat * V * S⁻¹
         U_mat = similar(mat, m, len)
         for i in 1:len
             if S[i] > 0
-                U_mat[:, i] = (mat * Vt_mat[:, i]) / S[i]
+                U_mat[:, i] = (mat * Q[:, i]) / S[i]
             else
                 U_mat[:, i] .= zero(T)
             end
         end
-        V_mat = Vt_mat'
+        V_mat = Q'
     end
 
-    if renormalize
-        _renormalize_singular_values!(S)
-    end
-
+    renormalize && _renormalize_singular_values!(S)
     return U_mat, S, V_mat
 end
 
@@ -439,18 +447,7 @@ function svd_trim(
     end
 
     res = _svd_with_fallback(mat)
-    vals = res.S
-    len = min(maxdim, count(>=(svd_min), vals))
-    if !isempty(vals)
-        len = max(1, len)
-    end
-    U = res.U[:, 1:len]
-    S = vals[1:len]
-    V = res.Vt[1:len, :]
-    if renormalize
-        _renormalize_singular_values!(S)
-    end
-    U, S, V
+    return _retained_svd_factors(res, _svd_retained_count(res.S, maxdim, svd_min), renormalize)
 end
 #---------------------------------------------------------------------------------------------------
 """
@@ -567,14 +564,8 @@ function _svd_truncate_by_error(
     renormalize::Bool=false
 )
     res, choice = _svd_rank_choice(mat; maxdim, mindim, truncerr, svd_min)
-    len = choice.chi_keep
-    U = res.U[:, 1:len]
-    S = res.S[1:len]
-    V = res.Vt[1:len, :]
-    if renormalize
-        _renormalize_singular_values!(S)
-    end
-    U, S, V, choice
+    U, S, V = _retained_svd_factors(res, choice.chi_keep, renormalize)
+    return U, S, V, choice
 end
 #---------------------------------------------------------------------------------------------------
 """
@@ -734,6 +725,24 @@ end
 # General transfer matrix
 #---------------------------------------------------------------------------------------------------
 """
+    kraus_mat(KL, KU; dir=:r)
+
+Matrix representation of the bilinear map defined by `kraus(KL, KU, ρ; dir)`.
+The operator acts on the column-major vectorization of `ρ`.
+"""
+function kraus_mat(KL::AbstractArray{<:Number, 3}, KU::AbstractArray{<:Number, 3}; dir::Symbol=:r)
+    if dir === :r
+        @tensor out[:] := KU[-2, 1, -4] * KL[-1, 1, -3]
+    elseif dir === :l
+        @tensor out[:] := KU[-3, 1, -1] * KL[-4, 1, -2]
+    else
+        error("Illegal direction: $dir.")
+    end
+    a, b, c, d = size(out)
+    return reshape(out, a*b, c*d)
+end
+
+"""
     gtrm(T1, T2)
 
 Build the mixed transfer matrix between two local tensors.
@@ -758,13 +767,7 @@ Notes:
   computations.
 """
 function gtrm(T1::AbstractArray{<:Number, 3}, T2::AbstractArray{<:Number, 3})
-    i1, _, k1 = size(T2)
-    i2, _, k2 = size(T1)
-    T1c = conj(T1)
-    ctype = promote_type(eltype(T1c), eltype(T2))
-    transfer_mat = Array{ctype, 4}(undef, i1, i2, k1, k2)
-    @tensor transfer_mat[:] = T1c[-2,1,-4] * T2[-1,1,-3]
-    reshape(transfer_mat, i1*i2, :)
+    return kraus_mat(T2, conj(T1))
 end
 #---------------------------------------------------------------------------------------------------
 """
@@ -806,6 +809,27 @@ end
 #---------------------------------------------------------------------------------------------------
 export apply_transfer, apply_chain_transfer
 
+@inline _transfer_mul!(::Nothing, A, B) = A * B
+@inline _transfer_mul!(dest, A, B) = mul!(dest, A, B)
+
+@inline function _transfer_site_right(T1, T2, ρ, tmp, out, dual=adjoint)
+    l1, d, r1 = size(T1)
+    l2, _, r2 = size(T2)
+    middle = _transfer_mul!(tmp, reshape(T2, l2*d, r2), ρ)
+    return _transfer_mul!(out, reshape(middle, l2, d*r1),
+                          dual(reshape(T1, l1, d*r1)))
+end
+
+@inline function _transfer_site_left(T1, T2, ρ, tmp, out, dual=adjoint)
+    l1, d, r1 = size(T1)
+    l2, _, r2 = size(T2)
+    middle = _transfer_mul!(tmp, transpose(ρ), reshape(T2, l2, d*r2))
+    # With a conjugated bra, conjugating the smaller result avoids a copy of
+    # the full site tensor.
+    result = _transfer_mul!(out, dual(reshape(middle, l1*d, r2)), reshape(T1, l1*d, r1))
+    return dual === adjoint ? conj!(result) : result
+end
+
 """
     apply_transfer(T1, T2, ρ; dir=:r)
 
@@ -832,6 +856,10 @@ function apply_transfer(
     ρ::AbstractMatrix;
     dir::Symbol=:r,
 )
+    return _apply_site_transfer(T1, T2, ρ, dir, adjoint)
+end
+
+function _apply_site_transfer(T1, T2, ρ, dir, dual)
     χL1, d, χR1 = size(T1)
     χL2, d2, χR2 = size(T2)
     d == d2 || throw(DimensionMismatch(
@@ -841,23 +869,12 @@ function apply_transfer(
         size(ρ) == (χR2, χR1) || throw(DimensionMismatch(
             "ρ has size $(size(ρ)); expected ($χR2, $χR1) for dir=:r"
         ))
-        # Step 1: tmp[χL2·d, χR1] = T2_mat[χL2·d, χR2] * ρ[χR2, χR1]
-        T2_mat = reshape(T2, χL2 * d, χR2)
-        tmp = T2_mat * ρ
-        # Step 2: ρ'[χL2, χL1] = tmp_view[χL2, d·χR1] * adjoint(T1_mat[χL1, d·χR1])
-        T1_mat = reshape(T1, χL1, d * χR1)
-        return reshape(tmp, χL2, d * χR1) * adjoint(T1_mat)
+        return _transfer_site_right(T1, T2, ρ, nothing, nothing, dual)
     elseif dir === :l
         size(ρ) == (χL2, χL1) || throw(DimensionMismatch(
             "ρ has size $(size(ρ)); expected ($χL2, $χL1) for dir=:l"
         ))
-        # Step 1: tmp[χL1, d·χR2] = transpose(ρ)[χL1, χL2] * T2_mat[χL2, d·χR2]
-        T2_mat = reshape(T2, χL2, d * χR2)
-        tmp = transpose(ρ) * T2_mat                           # (χL1, d·χR2)
-        tmp = reshape(tmp, χL1 * d, χR2)
-        # Conjugate the smaller output of tmp' * T1 rather than a site tensor.
-        T1_mat = reshape(T1, χL1 * d, χR1)
-        return conj!(adjoint(tmp) * T1_mat)
+        return _transfer_site_left(T1, T2, ρ, nothing, nothing, dual)
     else
         throw(ArgumentError("Illegal direction: $dir."))
     end
@@ -898,16 +915,9 @@ function apply_chain_transfer(
     ))
     n > 0 || throw(ArgumentError("T1s and T2s must be non-empty"))
     current = ρ
-    if dir === :r
-        for i in n:-1:1
-            current = apply_transfer(T1s[i], T2s[i], current; dir=:r)
-        end
-    elseif dir === :l
-        for i in 1:n
-            current = apply_transfer(T1s[i], T2s[i], current; dir=:l)
-        end
-    else
-        throw(ArgumentError("Illegal direction: $dir."))
+    dir in (:r, :l) || throw(ArgumentError("Illegal direction: $dir."))
+    for i in (dir === :r ? (n:-1:1) : (1:n))
+        current = apply_transfer(T1s[i], T2s[i], current; dir)
     end
     return current
 end
@@ -989,17 +999,12 @@ function apply_chain_transfer!(
         if dir === :r
             tmp = reshape(view(ws.tmp, 1:(χL2 * d * χR1)), χL2 * d, χR1)
             out = reshape(view(out_buf, 1:(χL2 * χL1)), χL2, χL1)
-            mul!(tmp, reshape(T2s[i], χL2 * d, χR2), ρ_view)
-            mul!(out, reshape(tmp, χL2, d * χR1), adjoint(reshape(T1s[i], χL1, d * χR1)))
+            _transfer_site_right(T1s[i], T2s[i], ρ_view, tmp, out)
             cur_rows, cur_cols = χL2, χL1
         else
             tmp = reshape(view(ws.tmp, 1:(χL1 * d * χR2)), χL1, d * χR2)
             out = reshape(view(out_buf, 1:(χR2 * χR1)), χR2, χR1)
-            mul!(tmp, transpose(ρ_view), reshape(T2s[i], χL2, d * χR2))
-            # conj(tmp' * flat(T1)) implements the transpose transfer
-            # without allocating a conjugated copy of the site tensor.
-            mul!(out, adjoint(reshape(tmp, χL1 * d, χR2)), reshape(T1s[i], χL1 * d, χR1))
-            conj!(out)
+            _transfer_site_left(T1s[i], T2s[i], ρ_view, tmp, out)
             cur_rows, cur_cols = χR2, χR1
         end
         in_buf, out_buf = out_buf, in_buf
@@ -1013,11 +1018,24 @@ function _chain_transfer_action(T1s, T2s; dir)
     return ρ -> copy(apply_chain_transfer!(workspace, T1s, T2s, ρ; dir))
 end
 
+# Materialize a square action in the column-major basis of its input.
+function _materialize_linear_map(action, ::Type{T}, shape::Tuple) where {T}
+    basis = zeros(T, shape)
+    matrix = Matrix{T}(undef, length(basis), length(basis))
+    for j in eachindex(basis)
+        basis[j] = one(T)
+        matrix[:, j] = vec(action(basis))
+        basis[j] = zero(T)
+    end
+    return matrix
+end
+
 # In the center equation the carry is ordered as T1 × T2, while the library's
 # left transfer uses T2 × T1. Transpose both sides to compute ∑ T1† X T2.
 function _left_chain_transfer_action(T1s, T2s)
-    transfer = _chain_transfer_action(T1s, T2s; dir=:l)
-    return X -> Matrix(transpose(transfer(transpose(X))))
+    workspace = ChainTransferWorkspace(T1s, T2s)
+    # Materialize the transpose directly as the owning Krylov output.
+    return X -> Matrix(transpose(apply_chain_transfer!(workspace, T1s, T2s, transpose(X); dir=:l)))
 end
 
 #---------------------------------------------------------------------------------------------------

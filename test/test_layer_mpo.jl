@@ -144,6 +144,20 @@ end
     ψ = rand_iMPS(ComplexF64, 3, 2, 2)
     @test_throws ArgumentError apply!(ψ, layer_mpo([(G, 2, 4)], 2))   # 3 is not a multiple of 2
     @test_throws ArgumentError apply!(rand_iMPS(Float64, 2, 2, 2), layer_mpo([(G * 1im, 2, 4)], 2))
+    @test_throws ArgumentError check_commuting([(ones(2, 3), 1, 1)])
+end
+
+@testset "Custom Trotter gate mapping runs for each stage" begin
+    layers = [[(_X, 1, 1)], [(_P1, 1, 1)]]
+    pure = trotter_mpos(layers, 0.1; n=1)
+    @test pure[1] === pure[3]
+    seen = Matrix{ComplexF64}[]
+    gate_map(G) = (push!(seen, copy(G)); G .*= length(seen))
+    mapped = trotter_mpos(layers, 0.1; n=1, gate_map)
+    @test length(seen) == 3
+    @test seen[1] ≈ seen[3] ≈ exp(-0.05im * _X)
+    @test seen[2] ≈ exp(-0.1im * _P1)
+    @test reshape(mapped[3][1], 2, 2) ≈ 3 * reshape(mapped[1][1], 2, 2)
 end
 
 @testset "truncate! treats every bond alike" begin
@@ -162,6 +176,26 @@ end
     @test all(s -> s.discarded_weight <= 1e-2, st.bond_stats)
 end
 
+@testset "Thin QR and LQ preserve the phase convention" begin
+    rng = MersenneTwister(462)
+    for T in (Float64, ComplexF64), dims in ((3, 5), (5, 3))
+        A = randn(rng, T, dims...)
+        for (factorize, split, isometry, left) in
+            ((lq, InfiniteTEBD._phased_lq!, InfiniteTEBD._lq_isometry, true),
+             (qr, InfiniteTEBD._phased_qr!, InfiniteTEBD._qr_isometry, false))
+            F = factorize(A)
+            triangular = Matrix(left ? F.L : F.R)
+            tiny = 100 * eps(real(T)) * max(norm(triangular), floatmin(real(T)))
+            phases = [abs(x) > tiny ? x / abs(x) : one(x) for x in diag(triangular)]
+            expected = left ? triangular .* transpose(conj.(phases)) : triangular .* conj.(phases)
+            factor, householder = split(copy(A))
+            Q = isometry(householder)
+            @test factor == expected
+            @test (left ? factor * Q : Q * factor) ≈ A
+        end
+    end
+end
+
 @testset "Explicit orthonormalization tolerance is strict" begin
     # Right-isometric tensor with an almost closed transfer gap. The identity
     # left seed moves by about 5e-12 per sweep, above the requested tolerance.
@@ -169,6 +203,15 @@ end
     B = zeros(2, 2, 2)
     B[:, 1, :] = Diagonal([sqrt(1 - p), sqrt(1 - q)])
     B[:, 2, :] = [0 sqrt(p); sqrt(q) 0]
+    # Rescale one output direction so one right sweep lands between the
+    # strict target and the default roundoff floor at its sweep budget.
+    A = copy(B)
+    A[2, :, :] .*= 1 + 1e-11
+    right, _, _ = InfiniteTEBD._right_orthonormalize([A]; maxiter=1)
+    @test apply_transfer(only(right), only(right), Matrix{Float64}(I, 2, 2)) ≈ I atol=1e-12
+    @test_throws CanonicalFormError InfiniteTEBD._right_orthonormalize([A];
+        maxiter=1, orth_tol=1e-13)
+
     ψ = iMPS([B], [fill(inv(sqrt(2.0)), 2)], 1)
     saved = deepcopy(ψ)
     W = iMPO([reshape(Matrix{Float64}(I, 2, 2), 1, 2, 2, 1)])
@@ -183,6 +226,13 @@ end
 end
 
 @testset "site-dependent energy density" begin
+    sites = [reshape(v, 1, :, 1) for v in ([1.0, 0], [0.0, 1, 0])]
+    heterogeneous = iMPS(sites, [[1.0], [1.0]], 2)
+    h3 = Diagonal([0.0, 2, 4])
+    @test energy_density(heterogeneous, [(h3, 2, 2)]) ≈ expect(heterogeneous, h3, 2, 2) / 2 ≈ 1
+    @test energy_density(heterogeneous, [(kron(_P0, h3), 1, 2)]) ≈ 1
+    @test_throws DimensionMismatch energy_density(heterogeneous, [(h3, 1, 1)])
+    @test_throws ArgumentError energy_density(heterogeneous, [(h3, 2, 2)]; n=0)
     rng = MersenneTwister(3)
     hA = _controlled((a, b) -> _rand_hermitian(rng, 2))
     hB = _controlled((a, b) -> _rand_hermitian(rng, 2))

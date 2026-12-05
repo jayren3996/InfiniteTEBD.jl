@@ -33,6 +33,9 @@ end
 using .SFW: SFW
 
 @testset "static validation before mutation" begin
+    product = product_iMPS([[1.0, 0.0]])
+    @test_throws ArgumentError InfiniteTEBD.fix_energy!(product, Diagonal([1.0, -1.0]), 1;
+                                                       target=1.0, cutoff=-1.0)
     q = kron(SFW.N, SFW.I2, SFW.N)
     ψ0 = SFW.gauss_seq(3)
     # two commuting three-site diagonal terms in one layer crossing the same bond (review reproducer)
@@ -45,6 +48,42 @@ using .SFW: SFW
     @test_throws ArgumentError scarfinder_step!(ψ, SFW.U, 2; nstep=2, maxdim=16,
         terms=[[(kron(SFW.I2, SFW.I2), 1, 3)]], target=0.3)
     @test ψ.Γ == ψ0.Γ && ψ.λ == ψ0.λ
+end
+
+@testset "Energy correction retries an annihilating trial" begin
+    h = 100 * Diagonal(ComplexF64[1, -1])
+    layers = [[(h, 1, 1)], [(-2h, 1, 1)]]
+    terms = reduce(vcat, layers)
+    ψ = product_iMPS(ComplexF64, [[sqrt(0.1), sqrt(0.9)]])
+    initial = deepcopy(ψ)
+
+    rejected = energy_fix!(ψ, layers, 1; target=0.0, maxstep=1)
+    @test !rejected.converged
+    @test rejected.steps == 1
+    @test rejected.residual ≈ 80
+    @test ψ.Γ == initial.Γ && ψ.λ == initial.λ
+
+    corrected = energy_fix!(ψ, layers, 1; target=0.0)
+    @test corrected.converged
+    @test abs(corrected.residual) <= 1e-6
+    @test energy_density(ψ, terms) ≈ corrected.residual atol=1e-12
+end
+
+@testset "Projection loss retains a resolvable cell overlap" begin
+    n = 32
+    discarded = 2.0^-50
+    a, b = sqrt(1 - discarded), sqrt(discarded)
+    left = zeros(ComplexF64, 1, 2, 2)
+    right = zeros(ComplexF64, 2, 2, 1)
+    left[1, 1, 1], left[1, 2, 2] = a, b
+    right[1, 1, 1] = right[2, 2, 1] = 1
+    empty = reshape(ComplexF64[1, 0], 1, 2, 1)
+    ψ = iMPS([left, right, [copy(empty) for _ in 3:n]...],
+             [[a, b], [[1.0] for _ in 2:n]...], n)
+    source = deepcopy(ψ)
+    result = project!(ψ, 1)
+    @test per_site_fidelity(source, ψ) == 1
+    @test result.loss ≈ -log1p(-discarded) / (2n) rtol=1e-12
 end
 
 @testset "MPO ScarFinder matches the physical output of the explicit PXP loop" begin

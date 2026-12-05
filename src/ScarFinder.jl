@@ -237,20 +237,6 @@ states where entanglement has merely migrated to other bonds.
 """
 _refinement_objective(ψ::iMPS) = maximum(ent_S(ψ, i) for i in 1:ψ.n)
 
-function _copy_imps_state!(dst::iMPS, src::iMPS)
-    dst.n == src.n ||
-        throw(DimensionMismatch("cannot copy iMPS states with different unit-cell lengths"))
-    resize!(dst.Γ, length(src.Γ))
-    resize!(dst.λ, length(src.λ))
-    for i in eachindex(src.Γ)
-        dst.Γ[i] = copy(src.Γ[i])
-    end
-    for i in eachindex(src.λ)
-        dst.λ[i] = copy(src.λ[i])
-    end
-    return dst
-end
-
 #---------------------------------------------------------------------------------------------------
 # ScarFinder: evolve off the manifold, project back onto it
 #---------------------------------------------------------------------------------------------------
@@ -342,21 +328,16 @@ function _project!(ψ::DenseIMPS, χ::Integer, prep; cutoff, target, tol, alpha,
     trial, _, lognorm, sliced = _truncated_state(ψ; maxdim=χ, cutoff, truncerr=0.0,
                                                 renormalize=true, canonical_input=reuse, orth_tol)
     loss = if report && !(reuse && !sliced)
+        logoverlap = _dominant_chain_eigenvalue(ψ.Γ, trial.Γ; tol=1e-14, logabs=true)
         lognorm_site = lognorm / ψ.n
-        reference = if abs(lognorm_site) <= _ORTH_TOL
-            ψ
-        else
-            # Reuse the input norm from canonicalization, distributing the scale
-            # over the cell so the mixed transfer does not underflow on long cells.
-            norm_site = exp(lognorm_site)
-            iMPS([A ./ norm_site for A in ψ.Γ], ψ.λ, ψ.n)
-        end
-        -log(min(per_site_fidelity(reference, trial), 1.0))
+        # A normalized input can acquire a roundoff-sized log norm in the
+        # canonicalization. Keep the same tolerance as the gauge check.
+        abs(lognorm_site) <= _ORTH_TOL && (lognorm_site = zero(lognorm_site))
+        max(lognorm_site - logoverlap / ψ.n, 0.0)
     else
         0.0
     end
-    ψ.Γ .= trial.Γ
-    ψ.λ .= trial.λ
+    _commit_imps!(ψ, trial)
     isnothing(prep) && return report ? (; loss, energy_error=nothing, converged=true) : nothing
     r = _energy_fix_core!(ψ, prep, χ; target, tol, alpha, maxstep, cutoff, orth_tol)
     return report ? (; loss, energy_error=r.residual, converged=r.converged) : nothing
@@ -526,5 +507,5 @@ end
 function fix_energy!(ψ::iMPS, h::AbstractMatrix, χ::Integer; target::Real, tol::Real=1e-6,
                      α::Real=0.1, maxstep::Integer=50, kwargs...)
     Base.depwarn("`fix_energy!(ψ, h, χ)` is deprecated, use `energy_fix!(ψ, terms, χ)`", :fix_energy!)
-    return energy_fix!(ψ, _uniform_terms(ψ, h), χ; target, tol, alpha=α, maxstep)
+    return energy_fix!(ψ, _uniform_terms(ψ, h), χ; target, tol, alpha=α, maxstep, kwargs...)
 end

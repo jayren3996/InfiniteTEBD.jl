@@ -4,6 +4,8 @@ using TensorKit: TensorMap, ←, ⊗, permute, norm, domain, block, blocks, svd_
 using LinearAlgebra: BLAS, Hermitian
 using Printf, Random, Statistics
 
+include("ExperimentalGradedQRTEBD.jl")
+
 const Ext = Base.get_extension(InfiniteTEBD, :InfiniteTEBDTensorKitExt)
 BLAS.set_num_threads(1)
 Random.seed!(6024)
@@ -37,7 +39,7 @@ function cut_comparison(ψ, P)
     cap = 16
     strategy = truncrank(cap) & trunctol(; atol=1e-12)
     exact(X) = svd_trunc!(X; trunc=strategy)
-    qr_cut(X) = Ext._symmetric_qr_split(X, seed; maxdim=cap, projection_tol=1e-4, expansion=2)
+    qr_cut(X) = ExperimentalGradedQRTEBD._symmetric_qr_split(X, seed; maxdim=cap, projection_tol=1e-4, expansion=2)
     A0, S0, B0, _ = exact(copy(M))
     _, _, _, info = qr_cut(copy(M))
     exact_error = norm(M - A0*S0*B0)^2 / norm(M)^2

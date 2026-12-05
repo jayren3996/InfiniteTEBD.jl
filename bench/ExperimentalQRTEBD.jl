@@ -1,3 +1,10 @@
+module ExperimentalQRTEBD
+
+using LinearAlgebra: qr, svd
+using InfiniteTEBD: DenseIMPS, SVDTOL, tensor_lmul!, tensor_umul, tensor_group_2
+using InfiniteTEBD: _finite_entries, _svd_rank_choice, _normalize_gate_sites,
+                    _check_gate_eltype, _operator_to_internal, _reconstruct_two_site
+
 # Private adjacent-gate prototype. A projection tolerance certifies the
 # written state, not the smallest acceptable rank in the full spectrum.
 function _thin_qr_basis(A, k)
@@ -86,4 +93,6 @@ function _applygate_qr_experiment!(ψ::DenseIMPS, G::AbstractMatrix, i::Integer,
     ψ.Γ[i0], ψ.Γ[j0] = tensors
     ψ.λ[i0] = only(spectra)
     return info
+end
+
 end

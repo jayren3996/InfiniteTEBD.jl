@@ -35,6 +35,14 @@ jobs:
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
+      - name: Select the minimum TensorKit version
+        if: matrix.version == '1.10' && matrix.group == 'symmetric,integration'
+        shell: julia --startup-file=no {0}
+        run: |
+          using TOML
+          project = TOML.parsefile("Project.toml")
+          project["compat"]["TensorKit"] = "=" * project["compat"]["TensorKit"]
+          open(io -> TOML.print(io, project), "Project.toml", "w")
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1

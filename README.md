@@ -37,7 +37,6 @@ conditions, and canonicalization assumes an injective iMPS throughout. For finit
 | 📊 **Transfer-matrix observables** | Overlaps, multi-site expectation values, entanglement entropy, and energy density. |
 | 🎯 **ScarFinder search** | Low-entanglement trajectories: `evolve!` off the manifold, `project!` back (`scarfinder!`). |
 | ⚛️ **Abelian-symmetric tensors** | `:U1`, `:Z2`, and products through an optional TensorKit extension. |
-| 🪜 **Adaptive bond dimension** | A ratchet on bond growth (`adaptive_bonddim`, `natural_bonddim`). |
 
 ## 📦 Installation
 
@@ -211,7 +210,7 @@ Full documentation lives at
 - [Getting Started](https://jayren3996.github.io/InfiniteTEBD.jl/dev/getting-started/) — installation, the first state, sanity checks.
 - [States and Canonical Form](https://jayren3996.github.io/InfiniteTEBD.jl/dev/imps/) — the storage convention, `canonical!`, runnable examples.
 - [Symmetric infinite MPS](https://jayren3996.github.io/InfiniteTEBD.jl/dev/symmetries/) — Abelian U(1)/Zₙ tensors via the TensorKit extension.
-- [Time Evolution](https://jayren3996.github.io/InfiniteTEBD.jl/dev/time-evolution/) — `applygate!`, `evolve!`, Trotter order, adaptive bond dimension.
+- [Time Evolution](https://jayren3996.github.io/InfiniteTEBD.jl/dev/time-evolution/) — `applygate!`, `evolve!`, Trotter order and truncation controls.
 - [Layer MPOs](https://jayren3996.github.io/InfiniteTEBD.jl/dev/layer-mpo/) — exact MPOs of commuting gate layers, `apply!`, `truncate!`, site-dependent energy fixing.
 - [Observables](https://jayren3996.github.io/InfiniteTEBD.jl/dev/observables/) — overlaps, expectation values, entropy, energy density.
 - [ScarFinder Workflow](https://jayren3996.github.io/InfiniteTEBD.jl/dev/scarfinder/) — evolve and project, the energy, the PXP example.
@@ -237,7 +236,7 @@ Runnable Jupyter notebooks live in [`examples/`](examples):
 | [`src/Contractions.jl`](src/Contractions.jl), [`src/TensorAlgebra.jl`](src/TensorAlgebra.jl) | Transfer-matrix factors and the low-level tensor contractions |
 | [`src/Krylov.jl`](src/Krylov.jl) | Dominant transfer-matrix eigenvalue via KrylovKit |
 | [`src/ScarFinder.jl`](src/ScarFinder.jl) | `scarfinder!`, `project!`, `energy_density`, `energy_span`, `operator_span` |
-| [`src/Miscellaneous.jl`](src/Miscellaneous.jl) | `inner_product` and the adaptive bond-dimension helpers |
+| [`src/Miscellaneous.jl`](src/Miscellaneous.jl) | Overlaps, transfer spectra and entanglement entropy |
 | [`src/SymmetricStubs.jl`](src/SymmetricStubs.jl) | Entry points for the symmetric API that require TensorKit |
 | [`ext/InfiniteTEBDTensorKitExt.jl`](ext/InfiniteTEBDTensorKitExt.jl) | TensorKit-backed Abelian-symmetric implementation |
 | [`docs/`](docs) | Documenter manual and worked examples |
