@@ -1,36 +1,23 @@
 # Symmetric infinite MPS
 
-`InfiniteTEBD.jl` ships with an optional symmetric backend that lets you exploit
-Abelian conservation laws — total `Sz`, particle number `N`, parity, or any
-combination of these — without ever leaving the `iMPS` API you already know.
-
-This page assumes you have run the dense examples in
-[States and Canonical Form](imps.md) and now want to take advantage of a
-symmetry your model has.
-
-Use TensorKit 0.17.3 or newer in the 0.17 series for a stock installation.
-TensorKit 0.16.5 can fail while repartitioning fusion trees on Julia 1.10
-and 1.12. The documentation examples use the 0.17 series.
-
-!!! tip "No TensorKit experience needed"
-    You do not need any prior experience with TensorKit. The sections below
-    introduce charges, flux, and arrow conventions from zero.
+Load TensorKit to store charge sectors explicitly for symmetries such as
+total `Sz`, particle number or parity. The extension requires TensorKit
+0.17.3 or newer in the 0.17 series. The examples here use U(1) charge and
+nearest-neighbor evolution with two-site `TensorMap` gates. The prepared
+endpoint gates, layer MPOs and built-in ScarFinder projection use the dense
+backend.
 
 ## What you gain
 
-For the spin-1/2 XXZ chain, total `Sz` is conserved. If you tell `InfiniteTEBD.jl`
-this, every internal tensor splits into independent blocks labelled by `Sz`,
-so at a fixed bond dimension `χ` only about `1/√χ` of the dense data still
-needs to be stored — a memory saving that grows like `√χ`. The numerical
-answer is unchanged; the runtime and memory both shrink.
+For the spin-1/2 XXZ chain, total `Sz` is conserved. The charge rule
+identifies which blocks of each tensor can be nonzero. Factorizations work
+on those blocks and retain states within the allowed charge sectors. Storage
+and runtime depend on the sector multiplicities and the sizes and number of
+the blocks.
 
-For a multi-site symmetric cell, `canonical!` starts the transfer solve
-at the bond with the smallest neutral operator space. It tests the identity
-and stored Schmidt environments against the relative transfer residual
-before starting Krylov iteration. It propagates the results back to the
-wraparound bond and uses an untruncated block-sparse LQ sweep followed by
-left-to-right SVD truncation. The physical split keeps its original starting
-bond and avoids forming the tensor with all of the cell's physical legs.
+For a multi-site symmetric cell, `canonical!` solves for charge-preserving
+transfer environments and sweeps through the cell using block-sparse
+factorizations. Each cut retains the charge labels of its Schmidt values.
 
 [`restore_canonical!`](@ref) also supports injective TensorKit states with
 full numerical Schmidt support. It keeps every graded bond space and
@@ -128,10 +115,10 @@ For a flux-0 tensor that balance is exact at every site:
     charge(left bond) + charge(physical) = charge(right bond)
 ```
 
-so the bond charge simply accumulates the physical charges as you walk along
-the chain. In the `Sz=0` Néel cell `product_iMPS(:U1, [-1, 1], [1, -1])` the
-bond charge runs `0 → +1 → 0`: site 1 puts `+1` on its physical leg and
-raises the bond to `+1`, site 2 puts `−1` and brings it back to `0`.
+so the bond charge accumulates the physical charges along the chain.
+In `product_iMPS(:U1, [-1, 1], [1, -1])`, the first vector lists the local
+basis charges and the second chooses a charge at each site. The neutral
+Néel cell has bond charges `0 → +1 → 0`.
 
 **Closing around the unit cell.** The lattice is infinite, so the right bond
 of the last site is glued to the left bond of the first. Those two graded
@@ -161,16 +148,17 @@ h = SzSz + 0.5 * (SpSm + SmSp)
 # Néel initial state in the Sz=0 sector
 ψ = product_iMPS(:U1, [-1, 1], [1, -1])
 
-# Imaginary-time iTEBD, two-site Trotter. The full converged run uses ~400
-# steps; here we keep it short so docs build quickly.
+# Apply one odd- and one even-bond gate per imaginary-time sweep.
 dt = 0.05
 gates = [(exp(-dt * h), 1, 2), (exp(-dt * h), 2, 1)]
 evolve!(ψ, gates, 60; maxdim=16, cutoff=1e-10)
 
-# Energy density (a full 400-step run converges to the Bethe-ansatz value
-# 1/4 - log(2) ≈ -0.4431).
 energy_density(ψ, h)
 ```
+
+The exact Heisenberg ground-state energy per site is
+$1/4 - \log 2 \approx -0.4431$. Compare the estimate as you increase the
+number of sweeps and the bond cap and reduce the time step.
 
 For Abelian nearest-neighbour gates, `truncerr` targets the fraction of
 squared singular values discarded across the entire cut, including all
