@@ -1,8 +1,20 @@
 # Changelog
 
-## 0.3.x
+## 0.3.0
 
 Layer MPOs and ScarFinder building blocks.
+
+### Upgrading from 0.2.0
+
+- Replace `chi_policy=:adaptive` and the associated `q` and `alpha` evolution
+  keywords with a discarded-weight target `truncerr` and the bond bounds
+  `mindim` and `maxdim`. The `natural_bonddim` and `adaptive_bonddim` helpers
+  were removed. ScarFinder's energy-correction `alpha` remains available.
+- `scarfinder_step!` now returns `(loss, energy_error, converged)`. Use
+  `project!` for projection and `energy_fix!` for energy correction.
+- Install and load `ITensors` and `ITensorMPS` for the optional
+  `InfiniteTEBD.imps2mps` conversion. The symmetric backend requires
+  TensorKit 0.17.3 or later in the 0.17 series.
 
 ### Changed
 
@@ -18,9 +30,8 @@ Layer MPOs and ScarFinder building blocks.
   with different local dimensions.
 - Energy correction prepares local observables once per solve and reuses
   them across imaginary-time trials.
-- `ITensors` and `ITensorMPS` are weak dependencies. `InfiniteTEBD.imps2mps`
-  is available after `using ITensorMPS`; `using InfiniteTEBD` alone loads in
-  about 1 s instead of 4 s.
+- `ITensors` and `ITensorMPS` are weak dependencies. Load both to use
+  `InfiniteTEBD.imps2mps`.
 - One ScarFinder driver for every evolution: an iteration is
   `evolve!(ψ, U, nstep)` followed by the new `project!(ψ, χ; terms, target)`
   (`truncate!`, then `energy_fix!`). `U` is a gate list, a vector of layer MPOs
@@ -69,6 +80,8 @@ Layer MPOs and ScarFinder building blocks.
   the trajectory. `release_recorder` records those samples.
 - The MPO `scarfinder!` supports `history`, `observe` and refinement.
 - `rand_iMPS(rng, T, n, d, dim)` and `translate(ψ, k)`.
+- `reduced_density` and reusable `measurement_environments` for local density
+  matrices. Use `log_per_site_fidelity` for normalized dense-state overlaps.
 
 ### Removed
 
