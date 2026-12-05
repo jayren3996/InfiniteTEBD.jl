@@ -72,7 +72,7 @@ Dense 门准备保留 `Diagonal` 类型，含稠密门的混合序列也保留�
 
 TensorKit 的 `restore_canonical!(ψ)` 已公开固定键空间的 Gram 恢复。它从最小 graded 键开始，逐站点传播两个环境，对每个虚键的方阵做分块分解，并分别验证右等距条件和左 Schmidt 环境。验证失败时原态保持完整。它归一化每个晶胞，并要求已有键空间具有完整数值支撑。需要截断可调用 `canonical!`。复数 U(1)、Z₂ 和 U(1)×Z₂ 均有空间与混合 transfer 重叠对照，另有 32 站点和原子失败测试。 [实现](../../../ext/InfiniteTEBDTensorKitExt.jl) · [TensorKit 文档](../../src/symmetries.md)
 
-Dense QR-TEBD 仍是私有实验核。它从上一轮右等距空间出发，用投影遗漏权重较大的行扩张，做 QR/LQ 后重新分解实际右投影的小核。返回候选误差、是否达到目标，以及是否使用 QR。若候选误差超阈值，退回原全 SVD。若全 SVD 在当前键维上限下仍达不到目标，返回该键维下的最优结果并标记未达标。常用 `applygate!`、`truncerr` 和 `BondStat` 继续使用原路径。 [实验核](../../../src/ExperimentalQRTEBD.jl)
+Dense QR-TEBD 仍是私有实验核。它从上一轮右等距空间出发，用投影遗漏权重较大的行扩张，做 QR/LQ 后重新分解实际右投影的小核。返回候选误差、是否达到目标，以及是否使用 QR。若候选误差超阈值，退回原全 SVD。若全 SVD 在当前键维上限下仍达不到目标，返回该键维下的最优结果并标记未达标。常用 `applygate!`、`truncerr` 和 `BondStat` 继续使用原路径。 [实验核](../../../bench/ExperimentalQRTEBD.jl)
 
 单线程 Julia 1.12.6 的近低秩合成切口对照，输入维数为 \((d\chi)\times(d\chi)\)，固定 \(\chi=12\)。种子 6023，矩阵是高斯左因子乘正交右基的伴随，加上系数 \(10^{-4}\) 的独立高斯扰动。两法保留相同的秩。表中的时间为七次中位数，只含切口分解与候选误差检查，排除了门收缩。
 

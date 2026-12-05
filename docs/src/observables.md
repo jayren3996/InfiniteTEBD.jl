@@ -1,38 +1,32 @@
 # Observables
 
-This page covers the measurement routines that act on a translationally
-invariant [`iMPS`](@ref). From a canonicalized state you can compute:
+Transfer-based overlaps can use the stored tensors in any gauge. Fast local
+measurements use the stored Schmidt spectra and need a normalized
+[canonical state](imps.md), or a measurement snapshot where supported.
 
-| Function | Returns |
-|----------|---------|
-| [`inner_product`](@ref) | self-norm per unit cell, or the overlap of two states |
-| [`expect`](@ref) | single-site and multi-site expectation values |
-| [`reduced_density`](@ref) | normalized density matrix on a short contiguous window |
-| [`ent_S`](@ref) | bipartite entanglement entropy across any bond |
-| [`energy_density`](@ref) | unit-cell averaged energy density of a local term |
-| [`energy_span`](@ref) | reachable low- and high-energy brackets |
-| [`operator_span`](@ref) | operator support inferred from `size(O)` |
-
-The signatures and edge-case behavior are documented in the
-[API Reference](api.md).
+| Function | Quantity |
+|:--|:--|
+| [`inner_product`](@ref) | Raw self or mixed spectral radius per unit cell |
+| [`log_per_site_fidelity`](@ref) | Log normalized overlap amplitude per site for dense states |
+| [`expect`](@ref), [`energy_density`](@ref) | Local expectation values and bulk energy per site |
+| [`reduced_density`](@ref) | Normalized density matrix on a short contiguous window |
+| [`ent_S`](@ref) | Bipartite entanglement entropy across a bond |
 
 ## Overlaps
 
-`inner_product(ψ)` returns the norm per unit cell, and `inner_product(ψ1, ψ2)`
-returns the overlap per unit cell of two states sharing a common unit-cell
-length. Both quantities are built from the unit-cell transfer matrix, not from
-a finite-chain contraction.
+`inner_product(ψ)` returns the self-transfer spectral radius per unit cell
+(a squared-norm convention). `inner_product(ψ1, ψ2)` returns the mixed
+transfer radius for two states of equal cell length. These are raw quantities
+and can change when the tensors are rescaled.
 
-If `ψ_1` and `ψ_2` have unit-cell tensors
-`[\Gamma_1^{(1)}, ..., \Gamma_n^{(1)}]` and
-`[\Gamma_1^{(2)}, ..., \Gamma_n^{(2)}]`, the package builds the unit-cell
-transfer matrix
+Writing $B_i^{(1)}$ and $B_i^{(2)}$ for the stored site tensors, the
+unit-cell transfer matrix is
 
 ```math
 E_{\mathrm{cell}}(\psi_1, \psi_2)
-= E_1(\Gamma_1^{(1)}, \Gamma_1^{(2)})
-  E_2(\Gamma_2^{(1)}, \Gamma_2^{(2)}) \cdots
-  E_n(\Gamma_n^{(1)}, \Gamma_n^{(2)}),
+= E_1(B_1^{(1)}, B_1^{(2)})
+  E_2(B_2^{(1)}, B_2^{(2)}) \cdots
+  E_n(B_n^{(1)}, B_n^{(2)}),
 ```
 
 where each local factor contracts the physical leg and keeps the virtual legs
@@ -41,8 +35,8 @@ open:
 ```math
 E_i{}_{(\beta_{i-1}, \alpha_{i-1}), (\beta_i, \alpha_i)}
 = \sum_s
-\overline{\Gamma_i^{(1)}(\alpha_{i-1}, s, \alpha_i)}
-\Gamma_i^{(2)}(\beta_{i-1}, s, \beta_i).
+\overline{B_i^{(1)}(\alpha_{i-1}, s, \alpha_i)}
+B_i^{(2)}(\beta_{i-1}, s, \beta_i).
 ```
 
 The reported value is the magnitude of the dominant eigenvalue of this product:
@@ -52,28 +46,37 @@ The reported value is the magnitude of the dominant eigenvalue of this product:
 = \left| \lambda_{\max}\!\bigl(E_{\mathrm{cell}}(\psi_1, \psi_2)\bigr) \right|.
 ```
 
-This convention differs from the usual finite-MPS inner product. The phase of
-the dominant eigenvalue is discarded, and the result is one per cell rather
-than for the whole chain. Two states that agree up to a global phase therefore
-report `1`, and orthogonal states report `0`.
+For normalized states that differ only by a phase, the mixed radius is one.
+Orthogonal infinite-chain states can still have a nonzero overlap amplitude per
+cell. For example, different product states whose onsite overlap is
+`1/√2` have a mixed radius of `1/2` over two sites.
 
 ```@example
 using InfiniteTEBD
 
 psi1 = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-psi2 = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-inner_product(psi1, psi2)
+psi2 = product_iMPS(ComplexF64, [[1, 1], [1, 1]])
+(; self=inner_product(psi1), mixed=inner_product(psi1, psi2))
 ```
 
-For a single argument, `inner_product(ψ)` reduces to the norm per unit cell of
-`ψ`:
+### Normalized per-site overlaps
 
-```@example
-using InfiniteTEBD
+For dense inputs, [`log_per_site_fidelity`](@ref) divides out the two
+self-transfer radii. With native cell lengths $n_a$ and $n_b$, and mixed
+transfer radius $\rho_{ab}$ over their common cell of length $L$,
 
-psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-inner_product(psi)
+```math
+\ell = \frac{\log \rho_{ab}}{L}
+     - \frac{1}{2}\left(\frac{\log \rho_{aa}}{n_a}
+                       + \frac{\log \rho_{bb}}{n_b}\right).
 ```
+
+The per-site amplitude is `exp(ℓ)` and the squared fidelity is `exp(2ℓ)`.
+Pass `period` explicitly as a common multiple for cells of unequal lengths.
+Cached `self_overlaps` refer to each state's own cell. For normalized
+inputs with the same cell length, [`per_site_fidelity`](@ref) directly
+gives the amplitude. For a raw logarithmic overlap and its derivatives,
+use [`mixed_logoverlap`](@ref).
 
 ## Matrix-free transfer maps
 
@@ -95,11 +98,9 @@ The self transfer is `apply_chain_transfer(ψ, ρ)`. For example, its right
 fixed point is the identity when the state is right-canonical and normalized:
 
 ```@example
-using InfiniteTEBD
-using LinearAlgebra
+using InfiniteTEBD, LinearAlgebra, Random
 
-ψ = rand_iMPS(ComplexF64, 2, 2, 3)
-canonical!(ψ)
+ψ = rand_iMPS(Xoshiro(314), ComplexF64, 2, 2, 3)
 χ = length(schmidt_values(ψ, ψ.n))
 seed = Matrix{ComplexF64}(I, χ, χ)
 transfer = ρ -> apply_chain_transfer(ψ, ρ)
@@ -112,42 +113,40 @@ magnitude returned by `inner_product`.
 
 ## Local expectation values
 
-`expect(ψ, O, i, j)` returns the real part of the expectation value of `O`
-acting on the contiguous block of sites `i:j` inside the periodic unit cell.
-When `j < i`, the support wraps around the cell. The matrix dimension of `O`
-must equal `d^(j - i + 1)` where `d` is the local Hilbert-space dimension.
-
-Single-site Pauli measurement on a two-site cell:
+`expect(ψ, O, i, j)` returns the real part of the expectation of `O` on the
+forward interval from `i` to `j`, using the normalized Schmidt-canonical
+state. The interval may wrap, and it fits within one cell. For a dense
+operator its matrix dimension is the product of the local dimensions over
+the interval. In `kron(A, B)`, the leftmost factor acts at the start.
 
 ```@example
-using InfiniteTEBD
+using InfiniteTEBD, LinearAlgebra
 
 psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
 Z = [1 0; 0 -1]
-expect(psi, Z, 1, 1)
+(; z1=expect(psi, Z, 1, 1), z2=expect(psi, Z, 2, 2),
+   z1z2=expect(psi, kron(Z, Z), 1, 2))
 ```
 
-The site index addresses the second basis state on site 2, so the same operator
-gives the opposite sign there:
+For a complex expectation value on a dense state, compute
+`tr(reduced_density(ψ, start, nsites) * O)`.
+
+### Several observables on the same endpoints
+
+Use `expect(ψ, ops, i, j)` with a vector of [`EndpointGate`](@ref) operators to
+measure the same two endpoints in a Schmidt-canonical dense iMPS. The results
+follow the order of the vector. A shared right factor matrix is propagated
+through the intervening sites once per batch. For enough distinct right
+factors, the dense BLAS path propagates the basis of right-end operators once.
 
 ```@example
 using InfiniteTEBD
 
-psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-Z = [1 0; 0 -1]
-expect(psi, Z, 2, 2)
-```
-
-Multi-site operators use `kron` (with the leftmost site as the leftmost factor)
-and span the contiguous interval `i:j`:
-
-```@example
-using InfiniteTEBD
-using LinearAlgebra
-
-psi = product_iMPS(ComplexF64, [[1, 0], [0, 1]])
-Z = [1 0; 0 -1]
-expect(psi, kron(Z, Z), 1, 2)
+ψ = product_iMPS(ComplexF64, [[1, 0], [0, 1], [1, 0], [0, 1]])
+X = [0.0 1.0; 1.0 0.0]
+Z = [1.0 0.0; 0.0 -1.0]
+ops = [EndpointGate([X], [Z]), EndpointGate([Z], [Z])]
+expect(ψ, ops, 1, 4)
 ```
 
 ## Reduced density matrices
@@ -157,10 +156,10 @@ Schmidt-canonical state `ψ`. It preserves complex coherences and uses the same
 physical basis as a `kron` product of onsite operators. Indices wrap through
 the cell, even when the window extends over more than one cell.
 
-For a state in an arbitrary gauge, call [`measurement_environments`](@ref) once
-and reuse the resulting snapshot across positions and window sizes. The snapshot
-owns the original tensors and environments. Prepare a new snapshot to measure
-the state after further evolution.
+For a dense state in an arbitrary gauge, call [`measurement_environments`](@ref)
+once and reuse the snapshot across positions and window sizes. This requires
+a unique dominant transfer sector. The snapshot owns its tensors and
+environments. Prepare a new snapshot to measure the state after evolution.
 
 ```@example
 using InfiniteTEBD
@@ -177,17 +176,16 @@ For local dimensions `d₁, …, dₖ`, the dense matrix has
 
 ## Entanglement entropy
 
-`ent_S(ψ, i)` returns the bipartite von Neumann entropy across bond `i`,
+`ent_S(ψ, i)` returns the bipartite von Neumann entropy in nats across bond `i`,
 computed directly from the stored Schmidt spectrum `ψ.λ[i]`. The bond index is
 wrapped periodically, so any integer is valid. The state should be
 canonicalized before measurement, otherwise `ψ.λ[i]` is not the Schmidt
 spectrum of a cut.
 
 ```@example
-using InfiniteTEBD
+using InfiniteTEBD, Random
 
-psi = rand_iMPS(ComplexF64, 2, 2, 4)
-canonical!(psi)
+psi = rand_iMPS(Xoshiro(1234), ComplexF64, 2, 2, 4)
 ent_S(psi, 1)
 ```
 

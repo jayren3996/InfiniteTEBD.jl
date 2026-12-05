@@ -6,74 +6,37 @@
 
 # InfiniteTEBD.jl
 
-`InfiniteTEBD.jl` implements the time-evolving block decimation (TEBD) algorithm
-for infinite matrix-product states (iMPS). A state is specified by a periodic
-unit cell and represented directly in the thermodynamic limit, so no
-finite-size extrapolation from a long open chain is required. This
-representation is appropriate when the observables of interest (entanglement
-structure, bulk energy density, and scar trajectories) are properties of the
-unit cell rather than of a particular system size.
+InfiniteTEBD.jl implements time-evolving block decimation (TEBD) for
+one-dimensional quantum lattice systems in the thermodynamic limit.
+An infinite matrix-product state (iMPS) stores one periodic unit cell
+of tensors and bond Schmidt spectra. The cell can resolve a physical
+period such as a staggered field, and bulk observables are computed
+directly from the periodic state.
 
-This site is the narrative manual: it explains the storage conventions and the
-main workflows, with runnable examples throughout. The source docstrings,
-collected on the [API Reference](api.md) page, are the precise reference for
-signatures and keyword defaults.
-
-!!! note "Formerly the unregistered `iTEBD` package"
-    `InfiniteTEBD` is the registered republication of the package previously
-    distributed, unregistered, as `iTEBD`. The original
-    [`iTEBD.jl`](https://github.com/jayren3996/iTEBD.jl) repository is kept as a
-    compatibility shim that re-exports `InfiniteTEBD`, so existing `using iTEBD`
-    code keeps working — see [Getting Started](getting-started.md).
+[Getting started](getting-started.md) takes you from installation to
+a two-site gate with analytically known Schmidt values and observables.
+This manual tracks the development branch. Julia General also provides
+registered releases.
 
 ## Choose a path
 
-| If you want to … | Start with |
-|------------------|------------|
-| Build your first infinite MPS | [Getting Started](getting-started.md) → [States and Canonical Form](imps.md) |
-| Evolve a state in real or imaginary time | [Time Evolution](time-evolution.md) |
-| Measure energy, entropy, or overlaps | [Observables](observables.md) |
-| Exploit a U(1) or Zₙ symmetry | [Symmetric infinite MPS](symmetries.md) |
-| Search for low-entanglement scar trajectories | [ScarFinder Workflow](scarfinder.md) |
-| Look up exact signatures and defaults | [API Reference](api.md) |
+| Task | Guide |
+|:--|:--|
+| Build a state and interpret its bond spectra | [States and canonical form](imps.md) |
+| Apply gates or choose a Trotter schedule | [Time evolution](time-evolution.md) |
+| Choose truncation settings and interpret local diagnostics | [Truncation](truncation-note.md) |
+| Compute a bulk observable, density matrix or overlap | [Observables](observables.md) |
+| Keep a conserved charge explicit | [Symmetric infinite MPS](symmetries.md) |
+| Search for a low-entanglement trajectory | [ScarFinder](scarfinder.md) |
+| Look up signatures, defaults or return values | [API reference](api.md) |
 
-A typical reading order is Getting Started → States and Canonical Form → Time
-Evolution → Observables, then ScarFinder and the API Reference as needed.
+## Choosing an evolution representation
 
-## A minimal example
+| What acts on the state | Representation |
+|:--|:--|
+| A contiguous gate spanning at most one cell length | Pass the matrix to [`applygate!`](@ref), or build a schedule with [`trotter_gates`](@ref). |
+| Two separated sites within one cell | Prepare the operator once with [`EndpointGate`](@ref), or route it explicitly through adjacent SWAPs with [`apply_endpoint_gate!`](@ref). |
+| A commuting layer repeated with a period shorter than its gates | Use [Layer MPOs](layer-mpo.md). For example, three-site PXP terms can act on a two-site iMPS cell. |
 
-The snippet below builds a random two-site unit cell with bond dimension 4,
-brings it to Schmidt-canonical form, and inspects the leading Schmidt spectrum.
-For a random initial state the dominant Schmidt value is close to 1 and the
-rest of the spectrum is small, which is what `canonical!` exposes by rotating
-the gauge into the Schmidt basis on every bond.
-
-```@example
-using InfiniteTEBD
-
-psi = rand_iMPS(ComplexF64, 2, 2, 4)
-canonical!(psi)
-
-(;
-    n_sites = length(psi.Γ),
-    n_bonds = length(psi.λ),
-    lambda1 = psi.λ[1],
-)
-```
-
-After `canonical!`, the stored tensors `psi.Γ[i]` are right-canonical and the
-entanglement structure on each bond is carried explicitly by `psi.λ[i]`. See
-[States and Canonical Form](imps.md) for the full convention and
-[Time Evolution](time-evolution.md) for how local gates are applied on top of
-this representation.
-
-## Package scope
-
-`InfiniteTEBD.jl` is intentionally direct: the unit cell, the local operators,
-and the truncation settings (`maxdim`, `cutoff`) are all specified explicitly.
-There is no automatic Hamiltonian builder, no finite-size DMRG, and no
-non-Abelian quantum-number bookkeeping. Abelian-symmetric tensors (U(1), Z_N,
-and products) are available through the TensorKit-based extension documented on
-the [Symmetric infinite MPS](@ref) page. The core stays small enough to read
-end to end, which suits exploratory tensor-network work and custom ScarFinder
-protocols.
+The endpoint and layer-MPO workflows use dense iMPS tensors. The optional
+TensorKit extension supports symmetry-resolved states and local evolution.

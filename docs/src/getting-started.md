@@ -1,129 +1,83 @@
 # Getting started
 
-This page installs the package, runs a one-line sanity check, and builds your
-first `iMPS` with `rand_iMPS` and `product_iMPS`.
-
 ## Installation
 
-`InfiniteTEBD` is **awaiting registration** in Julia's General registry. Until that lands, install it directly from GitHub:
+InfiniteTEBD requires Julia 1.10 or newer. Install the latest registered
+release in Julia's package REPL.
 
-```julia
-pkg> add https://github.com/jayren3996/InfiniteTEBD.jl
-```
-
-After it is registered, the standard by-name install will work too (**not available yet**):
-
-```julia
+```julia-repl
 pkg> add InfiniteTEBD
 ```
 
-Then load it with:
+This manual describes the development API, which may include functionality
+added since the latest release. To follow the development branch or a local
+checkout, use one of the following commands.
 
-```julia
-using InfiniteTEBD
+```julia-repl
+pkg> add https://github.com/jayren3996/InfiniteTEBD.jl
+pkg> dev /path/to/InfiniteTEBD.jl
 ```
 
-!!! note "Coming from `iTEBD`?"
-    This package was previously distributed, unregistered, as `iTEBD`. Julia's
-    General registry requires a package name with mixed case, so the registered
-    package is `InfiniteTEBD`. The original
-    [`iTEBD.jl`](https://github.com/jayren3996/iTEBD.jl) repository is kept as a
-    thin compatibility shim that re-exports `InfiniteTEBD`, so existing code that
-    installs it by URL and calls `using iTEBD` keeps working unchanged. New code
-    should use `InfiniteTEBD`.
+Install and load TensorKit alongside InfiniteTEBD if you want the optional
+graded backend. See [Symmetric infinite MPS](symmetries.md) for compatibility
+and examples.
 
-## Checking your install
+!!! note "Coming from iTEBD?"
+    The original [iTEBD.jl repository](https://github.com/jayren3996/iTEBD.jl)
+    re-exports InfiniteTEBD for older scripts. Use `using InfiniteTEBD` in
+    new code.
 
-A quick sanity check: construct a small state, canonicalize it, and look at
-the Schmidt spectrum on the first bond. If this runs without error and prints
-a normalized vector, the package is working.
+## Your first iMPS
 
-```@example install
-using InfiniteTEBD
+Start with a two-site cell in the product state $|00\rangle$ and apply
+$\exp(-i\pi X\otimes X/6)$ to sites 1 and 2. The resulting state repeats the
+dimer $\sqrt{3}|00\rangle/2 - i|11\rangle/2$. Its two Schmidt values
+inside each dimer are $\sqrt{3}/2$ and $1/2$. Between dimers the bond still
+has rank one. This gives a simple check of both the gate and the bond
+indexing.
 
-psi = rand_iMPS(ComplexF64, 2, 2, 4)
-canonical!(psi)
-psi.λ[1]
+```@example
+using InfiniteTEBD, LinearAlgebra
+
+X = [0 1; 1 0]
+Z = [1 0; 0 -1]
+psi = product_iMPS(ComplexF64, [[1, 0], [1, 0]])
+G = exp(-im * (π / 6) * kron(X, X))
+applygate!(psi, G, 1, 2; maxdim=4)
+
+(;
+    inside = schmidt_values(psi, 1),
+    between = schmidt_values(psi, 2),
+    z1 = expect(psi, Z, 1, 1),
+    z1z2 = expect(psi, kron(Z, Z), 1, 2),
+)
 ```
 
-Because `canonical!` renormalizes by default, `sum(psi.λ[1].^2)` should equal
-`1` up to floating-point error.
+The expected measurements are $\langle Z_1\rangle=1/2$ and
+$\langle Z_1 Z_2\rangle=1$. Use complex tensors for real-time gates.
+`product_iMPS` takes one local state vector per site and normalizes each
+vector. To start a relaxation from random tensors, use
+`rand_iMPS(ComplexF64, n, d, χ)`, where `n` is the period, `d`
+the local dimension and `χ` the initial bond dimension.
 
-## Your first `iMPS`
+## Reading site and bond indices
 
-A random state is the fastest way to get going. The signature
-`rand_iMPS(T, n, d, dim)` takes
+Site and bond labels start at 1. Bond `i` joins site `i` to site `i+1`
+along the chain. The last bond of the cell joins the last site to the
+first site of the next copy.
 
-- `T`: element type of the local tensors (e.g. `Float64`, `ComplexF64`),
-- `n`: number of physical sites in the periodic unit cell,
-- `d`: local Hilbert-space dimension at each site,
-- `dim`: bond dimension used to sample the initial random tensors.
-
-```@example first
-using InfiniteTEBD
-
-psi = rand_iMPS(ComplexF64, 2, 2, 4)
-```
-
-This is a two-site unit cell of qubits (`d = 2`) with bond dimension `4`. The
-returned state is already canonicalized, so `psi.λ[i]` holds the Schmidt
-spectrum on the bond to the right of site `i` and `psi.Γ[i]` holds the
-right-canonical tensor $B_i = \Gamma_i \lambda_i$.
-
-To inspect the entanglement structure on the first bond:
-
-```@example first
-psi.λ[1]
-```
-
-If you later mutate the tensors directly, call `canonical!(psi)` again before
-computing observables. The defaults `MAXDIM` and `SVDTOL` set the bond-dimension
-cap and the singular-value cutoff used during the SVD sweep.
-
-## Product states
-
-`product_iMPS` takes a vector of local site vectors, one per site of the unit
-cell, and builds the corresponding bond-dimension-1 product state. All site
-vectors must share the same local dimension; each is normalized internally.
-
-```@example product
-using InfiniteTEBD
-
-z2 = product_iMPS(ComplexF64, [[0, 1], [1, 0], [0, 1], [1, 0]])
-```
-
-The example above is a four-site $Z_2$ (Néel) state in the $\sigma^z$ basis.
-Bond dimension is `1`, so each `z2.λ[i]` is `[1.0]`.
+For a contiguous two-site gate `kron(A, B)`, use `(1, 2)` to act with
+`A` at site 1 and `B` at site 2. On a two-site cell, use `(2, 1)`
+for `A` at site 2 and `B` at site 1 of the following cell. Layer MPOs
+also accept explicit chain supports spanning more than one cell.
 
 ## Examples in the repository
 
-The [`examples/`](https://github.com/jayren3996/InfiniteTEBD.jl/tree/master/examples)
-directory contains runnable notebooks for the stable workflows:
+The [examples directory](https://github.com/jayren3996/InfiniteTEBD.jl/tree/master/examples)
+contains notebooks for canonical form, AKLT imaginary-time relaxation,
+PXP evolution and ScarFinder. Open the notebooks from the `examples/`
+directory so their `Pkg.activate("..")` loads the checkout.
 
-- `CanonicalForm.ipynb`
-- `AKLT_GS.ipynb`
-- `PXP.ipynb`
-- `PXP_ScarFinder.ipynb`
-
-Each notebook begins with
-
-```julia
-import Pkg
-Pkg.activate("..")
-```
-
-so it can be run directly from a repository checkout.
-
-## Where to go next
-
-If you came here asking "how do I evolve a state in time?", go straight to
-[Time Evolution](time-evolution.md) for the gate and Trotter interface.
-
-Other useful next stops:
-
-- [States and Canonical Form](imps.md) for the storage convention used for
-  `Γ` and `λ`, and the relationship to the bare Vidal form;
-- [Observables](observables.md) for overlaps, local expectation values, and
-  energy densities;
-- [ScarFinder Workflow](scarfinder.md) for the iterative low-entanglement
-  search routines.
+For a next step in the manual, see [Time evolution](time-evolution.md)
+for repeated gate schedules, or [States and canonical form](imps.md)
+for what the state stores after a truncation.

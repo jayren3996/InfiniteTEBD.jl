@@ -1,6 +1,7 @@
 using Documenter
 using InfiniteTEBD
 using LinearAlgebra
+import TensorKit
 
 DocMeta.setdocmeta!(InfiniteTEBD, :DocTestSetup, :(using InfiniteTEBD, LinearAlgebra); recursive=true)
 
@@ -17,13 +18,16 @@ makedocs(;
         "Guide" => [
             "Getting Started" => "getting-started.md",
             "States and Canonical Form" => "imps.md",
-            "Symmetric MPS" => "symmetries.md",
             "Time Evolution" => "time-evolution.md",
-            "Layer MPOs" => "layer-mpo.md",
             "Observables" => "observables.md",
+        ],
+        "Workflows" => [
+            "Layer MPOs" => "layer-mpo.md",
+            "Symmetric MPS" => "symmetries.md",
             "ScarFinder" => "scarfinder.md",
         ],
         "Reference" => [
+            "Truncation" => "truncation-note.md",
             "API Reference" => "api.md",
         ],
     ],

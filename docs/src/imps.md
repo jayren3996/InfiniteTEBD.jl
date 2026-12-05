@@ -1,44 +1,46 @@
 # States and canonical form
 
-This page covers four things:
-
-1. what an `iMPS` actually stores in memory,
-2. the absorbed-Schmidt convention used throughout the package (the most common source of confusion when comparing with the literature),
-3. what [`canonical!`](@ref) does to a state,
-4. when each truncation keyword matters in practice.
+The stored site tensors absorb the Schmidt weights on their right. This
+convention determines how to read the fields of an iMPS and when to restore
+the gauge before measuring it.
 
 ## What an `iMPS` stores
 
-An `iMPS` holds one periodic unit cell of an infinite matrix-product state with three fields:
+An `iMPS` holds one periodic unit cell of an infinite matrix-product state.
 
-- `ψ.Γ` — a vector of three-leg local tensors, one per site of the unit cell.
-- `ψ.λ` — a vector of Schmidt spectra, one per bond. `λ[i]` lives on the bond between site `i` and site `i+1`, with periodic wraparound at the end of the unit cell.
+- `ψ.Γ` — one tensor per site. Dense tensors have leg order `(left, physical, right)`.
+- `ψ.λ` — one spectrum per bond. `ψ.λ[i]` belongs to the bond between site `i` and site `i+1`, with periodic wraparound.
 - `ψ.n` — the unit-cell length.
 
-The Schmidt spectra are real and non-negative; the local tensors carry the element type of the state (`ComplexF64` by default).
+In a Schmidt-canonical state the spectra are real and non-negative.
+Dense states store them as vectors. The TensorKit backend uses graded
+`TensorMap` tensors and `DiagonalTensorMap` spectra. Use
+[`schmidt_values`](@ref) to read the spectrum on either backend.
 
 ## The absorbed-Schmidt convention
 
-The single rule to remember:
-
-> **The stored tensor has the right Schmidt values already multiplied in.**
-
-Formally, after canonicalization,
+After canonicalization the tensor stored at `ψ.Γ[i]` is
 
 ```math
 B_i = \Gamma_i \, \lambda_i,
 ```
 
-where `Γ_i` is the bare Vidal tensor of site `i` and `λ_i` is the Schmidt spectrum on the bond to its right. The package stores `B_i` (right-canonical), not `Γ_i`:
+where `Γ_i` is the bare Vidal tensor and `λ_i` is the spectrum stored at
+`ψ.λ[i]`. Let `B_i^s` be the virtual matrix for one physical index, and put
+$D_i=\operatorname{diag}(\lambda_i^2)$. The normalized canonical tensors obey
 
-- `ψ.Γ[i]` returns `B_i`.
-- `ψ.λ[i]` returns `λ_i`.
+```math
+\sum_s B_i^s (B_i^s)^\dagger = I,
+\qquad
+\sum_s (B_i^s)^\dagger D_{i-1} B_i^s = D_i.
+```
 
-So the symbol `Γ` in the struct field is a stored-tensor label and does not refer to the bare Vidal `Γ_i` from Vidal 2007. Most internal contractions ([`expect`](@ref), the transfer-matrix machinery used by `gtrm`, and the overlap in [`inner_product`](@ref)) work directly with `B_i`; reconstructing `Γ_i` is only needed when matching formulas in the literature.
+These identities explain why a local canonical contraction starts from the
+incoming squared Schmidt weights and closes on the right with the identity.
 
 ## Recovering the bare Vidal tensor
 
-Indexing returns the Vidal pair:
+Index the state to recover the Vidal pair.
 
 ```julia
 Γ_i, λ_i = ψ[i]
@@ -55,14 +57,11 @@ This divides the absorbed Schmidt values back out of `ψ.Γ[i]` on the fly and r
 canonical!(ψ; maxdim=MAXDIM, cutoff=SVDTOL, renormalize=true)
 ```
 
-Dense cells use the stored wraparound bond as the initial cut. When a
-fused prefix would exceed 1 MiB or the physical dimensions vary by site,
-the implementation applies transfer maps site by site and builds an
-untruncated right-isometric suffix using LQ. The subsequent left-to-right
-SVD sweep starts at the same seam and sees the same nonzero cut spectra
-as the grouped implementation, up to rounding. If a cutoff crosses a
-degenerate spectrum, the retained basis can depend on the decomposition.
-A second pass restores the gauge when truncation changes a bond dimension.
+On dense cells the decomposition starts at the wraparound bond and sweeps
+through the cell, subject to the requested truncation. A streaming path
+avoids fusing large physical blocks or sites with different dimensions.
+If a cutoff crosses a degenerate spectrum, the retained basis can depend
+on the decomposition.
 
 For a multi-site cell with `renormalize=false`, the split leaves the
 overall scale of the retained state in the tensors. A cutoff or rank cap
@@ -72,11 +71,11 @@ streaming path checks the transfer spectrum on small virtual bonds and
 uses a diagonal-sector diagnostic on larger bonds. TensorKit has its
 own canonicalization implementation.
 
-[`restore_canonical!`](@ref) restores the gauge of an injective dense iMPS at
-fixed bond dimensions. The default Gram method sweeps the left and right
-transfer environments site by site, starts from a smallest virtual bond,
-and normalizes the state per cell. It requires numerically invertible right
-environments on the stored bonds.
+[`restore_canonical!`](@ref) restores the gauge of an injective iMPS
+at fixed bond dimensions and normalizes it per cell. The default Gram
+method supports dense and TensorKit states. It sweeps left and right
+transfer environments site by site and requires numerical support on
+every stored bond.
 
 For an ill-conditioned basis, call `restore_canonical!(ψ; method=:qr)`.
 This iterates local LQ and QR factorizations until the virtual carry closes
@@ -97,17 +96,18 @@ default is `method=:gram`.
 To compress every bond to `χ`, use [`truncate!`](@ref).
 
 !!! warning "Injective setting"
-    This canonicalization path assumes a non-degenerate transfer spectrum. For
-    symmetry-broken or block-diagonal states (GHZ-like, spontaneously broken
-    `Z_2`, …) see the `noninjective` and `symmetry_break` keywords in
-    [`canonical!`](@ref).
+    The standard canonicalization assumes an isolated dominant transfer
+    fixed point. For diagnostic checks use `noninjective=:warn` (the default)
+    or `:error`. The ability to detect degeneracy depends on the backend and
+    seam size. Dense `symmetry_break=:auto` may select a sector of a simple
+    block-diagonal or GHZ-like state, which can change its local observables.
 
 ## Choosing the keywords
 
 For a healthy injective state the defaults are fine and you can ignore the keywords. Reach for them when:
 
-- `maxdim` — lower it only when you are willing to accept truncation error in exchange for a smaller bond dimension. The default cap `MAXDIM` is large enough that physical states usually saturate `cutoff` first.
-- `cutoff` — tighten it (e.g. `1e-14`) to discard tiny Schmidt tails for cleaner entanglement spectra; loosen it (e.g. `1e-8`) when speed matters more than the last few digits.
+- `maxdim` — the maximum retained bond dimension. Choose it for the state and the accuracy required by the calculation.
+- `cutoff` — an absolute floor on Schmidt values. Lower it to retain smaller modes, or raise it to discard modes below a chosen scale.
 - `renormalize` — keep `true` for normal use. After non-trivial truncation the retained spectrum is rescaled to unit norm, which is what almost every downstream routine expects.
 
 !!! warning "Truncation changes the state"
@@ -129,7 +129,7 @@ Both constructors interpret `Γs` as raw local tensors (any shape, any normaliza
 ## Overlap without recanonicalizing
 
 [`per_site_fidelity`](@ref) gives the overlap amplitude for two already
-normalized states. For raw tensors or states after a gate evolution, use
+normalized states. For dense raw tensors or states after gate evolution, use
 [`log_per_site_fidelity`](@ref) to divide out both self-transfer radii. This
 uses the stored tensors directly, so the Schmidt vectors need not be in
 canonical form.
@@ -147,10 +147,9 @@ first with [`translate`](@ref) if a physical translation is intended.
 ## Example: random state, both views of site 1
 
 ```@example states
-using InfiniteTEBD
+using InfiniteTEBD, Random
 
-psi = rand_iMPS(ComplexF64, 1, 2, 4)
-canonical!(psi; maxdim=4, cutoff=1e-12, renormalize=true)
+psi = rand_iMPS(Xoshiro(1234), ComplexF64, 1, 2, 4)
 
 stored_B = psi.Γ[1]
 Gamma1, lambda1 = psi[1]

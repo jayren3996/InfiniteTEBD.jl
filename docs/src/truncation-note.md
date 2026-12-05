@@ -1,64 +1,55 @@
 # Truncation note
 
-In one line: the gate-evolution controller picks the smallest bond dimension
-whose discarded weight falls below `truncerr`, then clamps the result to
-`[mindim, maxdim]`.
+Use `truncerr` to set a local accuracy target and `maxdim` to bound the cost.
+Check the actual discarded weight to see whether the two settings are compatible.
 
 ## Gate-evolution semantics
 
-`applygate!` and both `evolve!` methods share the same truncation interface:
+On each updated cut, the controller computes the relative squared Schmidt tail
 
-- `maxdim` — hard cap on the kept bond dimension.
-- `mindim` — minimum kept bond dimension.
-- `truncerr` — target discarded weight per updated bond.
-- `svd_min` — absolute floor on retained singular values.
-- `return_stats` — return per-bond and per-gate diagnostics alongside the
-  mutated state.
+```math
+w_{\mathrm{disc}}(\chi) = \frac{\sum_{k>\chi} s_k^2}{\sum_k s_k^2},
+```
 
-Given the post-gate singular values `s`, the controller proceeds as follows.
-
-1. normalize `p = abs2.(s) / sum(abs2.(s))`,
-2. define `w_disc(χ) = sum(p[χ+1:end])`,
-3. choose the smallest `χ` with `w_disc(χ) <= truncerr`,
-4. clamp `χ` to `[mindim, maxdim]`.
-
-When `truncerr` cannot be reached within `maxdim`, the update keeps `maxdim`
-and flags the bond as saturated in the returned statistics.
+where the post-gate singular values `s` are ordered from largest to smallest.
+It chooses the smallest rank with `w_disc(χ) ≤ truncerr` and applies the bounds
+`mindim` and `maxdim`, subject to the available rank. The absolute singular-value
+floor `svd_min` can reduce the rank further, respecting `mindim` when the cut
+has enough singular values. With `truncerr=0` (the default), the cap and floor
+control the truncation of nonzero modes.
 
 ## Typical settings
 
-A conservative default for moderate Trotter steps is
-`truncerr=1e-10, maxdim=64`. Tighten `truncerr` (for example `1e-12`) when
-running long imaginary-time cooling or when an observable depends on
-small singular values; loosen it (toward `1e-8`) when the simulation is
-saturating `maxdim` and you accept a controlled loss of accuracy in exchange
-for a smaller bond dimension. `mindim` mainly matters during the early steps
-of a quench, where it prevents the bond from collapsing before correlations
-build up. Leave `svd_min` near machine epsilon unless the singular spectrum
-has a clear numerical noise floor that should be cut.
+Start with a target appropriate to the observable and a cap your computation
+can afford. Use `return_stats=:summary` in `evolve!` for run-level diagnostics,
+or `return_stats=true` to inspect individual cuts.
 
-Passing `return_stats=true` gives back per-bond `discarded_weight` and
-`chi_keep`, the per-gate `max_discarded_weight` and `num_saturated`, and the
-run-level aggregates `mean_discarded_weight` and `max_kept_dim`. These are
-the right quantities to log when verifying that a chosen `(truncerr, maxdim)`
-pair is actually doing what you expect: persistent saturation means `maxdim`
-is too small for the requested accuracy, while a `max_discarded_weight`
-several orders of magnitude below `truncerr` means you can shrink `maxdim`
-without harm.
+| Diagnostic | Interpretation |
+|:--|:--|
+| `num_at_cap` | The retained rank equals `maxdim`. The requested target may still have been met. |
+| `num_saturated` | The rank requested by the discarded-weight rule exceeded `maxdim`. MPO evolution counts only modes that pass its singular-value floor. |
+| `num_target_unmet` | The actual weight discarded after the cap and floor exceeded the target. |
+| `max_discarded_weight` | The largest local discarded fraction in the run. |
+
+Compare the observables of interest while varying the time step and the
+truncation settings. A sum of local discarded weights is a diagnostic for
+the simulation, and does not give a rigorous error bar on those observables.
 
 ## `truncerr` versus `cutoff`
 
 Gate-evolution truncation and canonicalization use distinct thresholds, and
-this is the most common source of confusion. `truncerr` is the discarded
-weight target during `applygate!` and `evolve!`.
-The `cutoff` keyword used by `canonical!` and the ScarFinder projection
-helpers is an absolute floor on retained singular values during
-canonicalization and fixed-dimension compression. Setting one does not affect
-the other; both are typically active during a full evolution.
+this is the most common source of confusion. `truncerr` is the target discarded
+weight during `applygate!` and `evolve!`.
+The `cutoff` keyword in `canonical!` and ScarFinder projection controls an
+absolute singular-value floor. Any separate call to `canonical!` makes its own
+truncation decisions. The same operation can apply both kinds of threshold,
+for example `apply!(ψ, W; truncerr, cutoff)` for a layer MPO. The MPO path
+uses `max(cutoff, 1e-14)` as its floor on the spectrum used for truncation.
 
 ## Migrating older scripts
 
 The Rényi-rank strategy (`chi_policy=:adaptive`) and its `q` and `alpha`
 evolution keywords were removed. Use `truncerr` with `mindim` and `maxdim`
-to choose the rank from the discarded weight. Existing calls with
-`chi_policy=:fixed` keep working.
+to choose the rank from the discarded weight. To reproduce a trajectory
+generated by the old strategy, run it with the original package revision.
+Existing calls with `chi_policy=:fixed` keep working.

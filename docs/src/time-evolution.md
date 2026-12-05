@@ -1,8 +1,9 @@
 # Time evolution
 
-Time evolution proceeds by applying local gates to the unit cell and
-re-canonicalizing the bonds that the gate touched. This page covers the local
-update, the layered Trotter helpers, and bond truncation.
+For a gate on a contiguous block, use [`applygate!`](@ref). For a two-site
+gate with intervening sites, use [`EndpointGate`](@ref) or the SWAP route
+described below. If a whole commuting layer has a shorter period than the
+gate support, use [Layer MPOs](layer-mpo.md) to keep that period.
 
 ## Local gate updates
 
@@ -13,22 +14,26 @@ applygate!(ψ, G, i, j; maxdim=MAXDIM, mindim=1, truncerr=0.0,
            svd_min=SVDTOL, renormalize=true, return_stats=false)
 ```
 
-where `i:j` is the contiguous support inside the periodic unit cell (the range
-may wrap around). The gate `G` is a dense operator whose dimension must match
-the total physical dimension of the block.
+The support runs forward from `i` to `j`, wrapping if needed, and each site in
+the support must occur at most once in the unit cell. For example, `(2, 1)`
+on a two-site cell acts on site 2 and then site 1 of the next cell. In
+`kron(A, B)`, `A` acts on the first site of the support. The matrix dimension
+is the product of the local dimensions.
 
 Truncation on the updated internal bonds is governed by the same controller
 documented on the [truncation](truncation-note.md) page:
 
 - `maxdim` is a hard cap on the kept bond dimension.
 - `mindim` is the minimum kept dimension (default `1`).
-- `truncerr` is a target discarded weight. The default `0.0` selects fixed-cap
-  behavior. Positive values let the controller discard modes while the total
-  discarded weight stays within the target.
+- `truncerr` sets the target relative discarded weight. A positive value lets
+  the controller retain fewer modes when the discarded tail stays within the target.
 - `svd_min` is an absolute singular-value floor applied after the
   discarded-weight rule.
-- `renormalize=true` rescales the kept Schmidt values so the state stays
-  normalized.
+- `renormalize=true` rescales the kept Schmidt values at the local cut.
+
+Discarding weight or applying a non-unitary gate can change the Schmidt
+environments beyond the gate support. Restore the global gauge when the next
+measurement needs valid Schmidt spectra on every bond.
 
 For repeated sweeps, use
 
@@ -48,8 +53,8 @@ one `applygate!` update or after every full `evolve!` sweep. Choose
 dimensions left by the local SVD, and requires full numerical support on
 those bonds.
 
-The older `recanonicalize=true` keyword runs the truncating `canonical!`
-after a wrap gate, or after any endpoint gate update.
+On dense states, `recanonicalize=true` restores the global canonical form
+after every gate and can truncate bonds outside the gate's support.
 Use either `gauge` or `recanonicalize` in a call. The returned bond statistics
 describe the local gate cuts.
 
@@ -206,20 +211,38 @@ For a six-site cell, the example follows `5, 6, 1, 2`. A route must fit
 within a single cell. Choose the order of gates according to the physical
 Trotter layers. The library does not schedule simultaneous long-range gates.
 
-The default endpoint update factorizes the operator across its two physical
-sites. A right-to-left LQ sweep transports these factors along the interval.
-A left-to-right SVD sweep applies the usual bond truncation rule. This
-avoids both the fused interval tensor and explicit identity tensors between
-the endpoints. A `Diagonal` input uses the phase table directly during
-preparation and during a contiguous diagonal update. Set the operator Schmidt
-cutoff with `EndpointGate(G, (dleft, dright); op_rtol)` and pass state
-truncation controls to `applygate!`. A prepared `EndpointGate` also works
-with `expect` to measure a two-site operator across the interval on a
-Schmidt-canonical state.
+The prepared gate stores an operator Schmidt decomposition. The update pushes
+its factors along the interval without forming a matrix on the full block.
+`EndpointGate(G, (dleft, dright); op_rtol)` controls the operator approximation.
+The truncation keywords passed to `applygate!` control the separate approximation
+of the state. A prepared `EndpointGate` can also represent a two-site observable
+for `expect`.
 
-[`apply_endpoint_gate!`](@ref) supports existing calls with a two-site
-matrix, including `method=:swap`. The SWAP route can truncate at extra cuts
-during routing.
+For explicit SWAP routing, call
+[`apply_endpoint_gate!`](@ref) with `method=:swap`. It brings the two sites
+together with adjacent SWAPs, applies the gate, then undoes the routing.
+This route requires equal local dimensions along the interval and can
+truncate at extra cuts during the forward and return trips. It is useful
+when you want to reproduce a SWAP-based schedule or compare the two
+truncation histories.
+
+```@example
+using InfiniteTEBD, LinearAlgebra
+
+X = [0 1; 1 0]
+G = exp(-0.23im * kron(X, X))
+initial = product_iMPS(ComplexF64, [[1, 0] for _ in 1:6])
+factored, routed = deepcopy(initial), deepcopy(initial)
+
+applygate!(factored, EndpointGate(G, (2, 2)), 5, 2; maxdim=16, recanonicalize=true)
+apply_endpoint_gate!(routed, G, 5, 2; method=:swap, maxdim=16, recanonicalize=true)
+
+# Compare the physical state on the four-site interval 5, 6, 1, 2.
+reduced_density(factored, 5, 4) ≈ reduced_density(routed, 5, 4)
+```
+
+Both routes agree up to numerical error here. At a restrictive bond cap they
+can produce different states because truncation takes place at different points.
 
 To prepare a Hermitian product term directly, use
 `EndpointGate(A, B, -im*dt)`. It diagonalizes the two local operators and
